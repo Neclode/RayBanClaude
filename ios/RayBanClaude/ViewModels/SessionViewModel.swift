@@ -278,6 +278,7 @@ final class SessionViewModel: ObservableObject {
             if hasBeenConnected { waitForReconnect() } else { connectionDown() }
         case .disconnected:
             hasBeenConnected = false
+            announcedUnreachable = false
             dropTask?.cancel()
             dropTask = nil
             connectionDown()
@@ -302,9 +303,18 @@ final class SessionViewModel: ObservableObject {
         // Never fail silently: say it once per outage (the app keeps retrying on its own)
         guard !announcedUnreachable else { return }
         announcedUnreachable = true
-        announce(Self.unreachableAnnouncement)
-        // In your pocket iOS would suspend the app now, and it could never reconnect
-        if config.wakeWordEnabled, config.listenWhenLocked { speechManager.stayAwake(minutes: tuning.awakeMinutes) }
+        if speechManager.isSpeaking {
+            speechQueue.append(Speech(text: Self.unreachableAnnouncement)) // let the reply finish first
+        } else {
+            announce(Self.unreachableAnnouncement)
+        }
+        stayAwakeInOutage()
+    }
+
+    /// In your pocket iOS would suspend an app that records nothing, and it could never reconnect
+    private func stayAwakeInOutage() {
+        guard announcedUnreachable, config.wakeWordEnabled, config.listenWhenLocked else { return }
+        speechManager.stayAwake(minutes: tuning.awakeMinutes)
     }
 
     private func connectionDown() {
@@ -314,6 +324,7 @@ final class SessionViewModel: ObservableObject {
         if isWatching { endWatching(reason: "disconnected") }
         guard state != .disconnected else { return }
         speechManager.releaseMicrophone()
+        stayAwakeInOutage()
         state = .disconnected
     }
 
@@ -439,6 +450,7 @@ final class SessionViewModel: ObservableObject {
             speechManager.enterStandby()
         } else {
             speechManager.releaseMicrophone() // without the wake word nobody needs the microphone
+            stayAwakeInOutage()
         }
         state = isProcessing ? .thinking : restingState
     }

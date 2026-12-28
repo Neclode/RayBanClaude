@@ -33,6 +33,7 @@ final class SessionLoopTests: XCTestCase {
     }
 
     private func start(grace: Double = 20, speakingBase: Double = 15, pause: Double = 0.1) async throws {
+        world.mustStayAwake = false // disconnecting on purpose may let the app sleep
         app?.disconnect()
         try await rig("/settings", ["dropGraceSeconds": grace]) // the PC decides, its settings arrive on connect
         var config = ClaudeConfig()
@@ -113,6 +114,22 @@ final class SessionLoopTests: XCTestCase {
         try await ask("back again")
         try await answered("back again")
         XCTAssertEqual(said.filter { $0 == SessionViewModel.unreachableAnnouncement }.count, 1)
+        XCTAssertEqual(world.gaps, [])
+    }
+
+    func testOutageDuringRepliesLetsThemFinishAndKeepsTheAppAwake() async throws {
+        try await start(grace: 1)
+        world.replyDuration = 1.5
+        try await rig("/say", ["text": "First part."])
+        try await rig("/say", ["text": "Second part."])
+        try await waitUntil("speaking") { self.app.speechManager.isSpeaking }
+        try await rig("/drop?ms=7000", [:])
+        let expected = ["First part.", "Second part.", SessionViewModel.unreachableAnnouncement]
+        try await waitUntil("all spoken", timeout: 12) { self.said == expected && !self.app.speechManager.isSpeaking }
+        XCTAssertTrue(world.awake.isOn)
+        world.replyDuration = 0.03
+        try await waitUntil("standby after the outage", timeout: 20) { self.app.state == .standby && self.world.microphone.isRunning }
+        XCTAssertEqual(said, expected)
         XCTAssertEqual(world.gaps, [])
     }
 
