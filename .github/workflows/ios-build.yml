@@ -35,7 +35,12 @@ jobs:
           xcode-version: latest-stable
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        # Prebuilt and checksum-pinned: brew compiles it from source on Intel runners (about 10 minutes)
+        run: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  /tmp/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q /tmp/xcodegen.zip -d /tmp
+          echo "/tmp/xcodegen/bin" >> "$GITHUB_PATH"
 
       # Your Meta app ID and bundle ID never live in the repo: they come from the fork's Actions
       # variables/secret (all optional, see ios/Secrets.xcconfig.example and MY-STEPS.md).

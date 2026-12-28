@@ -393,8 +393,12 @@ final class SpeechManager: NSObject, ObservableObject {
         stopSpeaking()
         isSpeaking = true
         spokenWords = Set(VoiceCommand.words(in: text))
-        speakWithApple(text)
-        guard bargeInEnabled else { return }
+        // Over the glasses the microphone is off while Claude speaks (see configureForGlassesPlayback), so there is
+        // no voice barge-in – the stop button interrupts. Listening resumes afterwards.
+        let overGlasses = AudioSessionManager.shared.isBluetoothConnected
+        if overGlasses { releaseMicrophone() }
+        speakWithApple(text, overGlasses: overGlasses)
+        guard bargeInEnabled, !overGlasses else { return }
         do {
             try startListening(mode: .bargeIn)
         } catch {
@@ -417,8 +421,12 @@ final class SpeechManager: NSObject, ObservableObject {
         onSpeechFinished?()
     }
 
-    private func speakWithApple(_ text: String) {
-        try? AudioSessionManager.shared.configureForVoiceChat()
+    private func speakWithApple(_ text: String, overGlasses: Bool) {
+        if overGlasses {
+            try? AudioSessionManager.shared.configureForGlassesPlayback()
+        } else {
+            try? AudioSessionManager.shared.configureForVoiceChat()
+        }
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = Self.bestVoice(for: languageCode)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate

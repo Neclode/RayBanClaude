@@ -29,6 +29,19 @@ final class AudioSessionManager {
         routeToBluetoothMicIfAvailable()
     }
 
+    /// Speech through the glasses in music quality (A2DP), like a song. Over the voice connection (HFP) replies
+    /// were silent on Ray-Ban Meta. There is no microphone in this mode: `configureForVoiceChat` brings it back.
+    func configureForGlassesPlayback() throws {
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback { try session.setCategory(.playback, mode: .spokenAudio) }
+        try session.setActive(true)
+    }
+
+    /// Glasses or headset connected – in voice mode (HFP) as well as in music mode (A2DP)
+    var isBluetoothConnected: Bool {
+        isBluetoothInputActive || AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .bluetoothA2DP }
+    }
+
     /// Order for microphone and speaker: Ray-Ban Meta → other Bluetooth headset → iPhone.
     /// With Bluetooth voice connections (HFP), the speaker automatically follows the microphone.
     func routeToBluetoothMicIfAvailable() {
