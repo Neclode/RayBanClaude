@@ -10,5 +10,11 @@
     "maxDimension": 768,
     "minChangePercent": 4
   },
+  "app": {
+    "sound": "music",
+    "dropGraceSeconds": 20,
+    "followUpSeconds": 8,
+    "awakeMinutes": 10
+  },
   "phoneActions": ["timer", "alarm", "cancel_timer", "save_photo"]
 }

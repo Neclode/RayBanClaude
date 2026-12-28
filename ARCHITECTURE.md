@@ -22,6 +22,7 @@ Ray-Ban Meta Gen 2 ──Bluetooth──▶ iPhone app (ios/) ──WebSocket + 
 | Launcher | `start-glasses.cmd` | Starts Claude Code with the channel attached, the safety gate on, and the allowed folders added. Never uses `--dangerously-skip-permissions`; clears `ANTHROPIC_API_KEY` for its own window so the subscription is used |
 | Dashboard | `channel/dashboard.*` | `http://localhost:18790`, reachable from the PC only: pairing QR code and activity log |
 | Fake phone | `channel/test/fake-phone.ts`, `channel/test/stand-in.ts` | Test clients that behave like the app (see SETUP-STATUS.md) |
+| Simulator tests | `ios/RayBanClaudeTests/`, `channel/test/sim-rig.ts` | The app logic against the real server with a stand-in Claude; microphone, voice and Bluetooth are simulated, the glasses camera is Meta's `MWDATMockDevice`. Job "test" in `ios-build.yml` |
 | iOS build | `.github/workflows/ios-build.yml` | Builds an unsigned IPA on a GitHub macOS runner; artifact `RayBanClaude-ipa` |
 
 ## Ports and network
@@ -64,6 +65,27 @@ Tools the server gives Claude: `reply`, `edit_message`, `request_photo`, `confir
 `phone_action` only carries out the kinds listed under `phoneActions` in `glasses.config.json`
 (default: timer, alarm, cancel_timer, save_photo). The server refuses the rest and sends the
 phone a sentence saying so; the app checks the same list before asking iOS for any permission.
+
+## When the connection drops
+
+- The app confirms every reply (`reply_ack`). The server keeps an unconfirmed reply for 30 minutes and
+  sends it again when the phone is back; an open read-back is repeated too.
+- The app sends a question again until the server confirms it (`ack`); the server passes a repeated one on once.
+- Replies are spoken one after the other. A read-back can only be confirmed after it was read out.
+
+## Settings for the app, changed on the PC
+
+The `app` part of `glasses.config.json` is sent to the phone within two seconds, no new build needed:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `sound` | `music` | `music`: glasses microphone, replies play like a song · `musicPhoneMic`: the same, but the iPhone listens for "stop" during a reply · `phoneMic`: always the iPhone microphone, the Bluetooth connection is never switched · `call`: everything in call mode |
+| `dropGraceSeconds` | 20 | A shorter connection drop is not mentioned |
+| `followUpSeconds` | 8 | After a reply, listen this long without the wake word |
+| `awakeMinutes` | 10 | How long the app stays awake off screen while the PC is unreachable |
+
+The app's technical log (events and times, never what was said) arrives in
+`%USERPROFILE%\.claude\channels\raybanclaude\app-log.txt`, including the reason of a crash.
 
 ## The "confirm" gate
 
