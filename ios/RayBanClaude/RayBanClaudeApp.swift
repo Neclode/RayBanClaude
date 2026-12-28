@@ -21,6 +21,7 @@ struct RayBanClaudeApp: App {
             WearablesSupport.isConfigured = true
         } catch {
             print("[App] Could not configure Meta SDK: \(error)")
+            AppLog.shared.add("app", "Meta SDK not configured: \(error)")
         }
         _viewModel = StateObject(wrappedValue: SessionViewModel())
         HUDAppearance.apply()
