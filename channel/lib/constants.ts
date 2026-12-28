@@ -77,6 +77,23 @@ export const WATCH_TIMEOUT_MINUTES = { fallback: 10, min: 1, max: 10 } as const
 export const WATCH_MAX_DIMENSION = { fallback: 768, min: 256, max: 1568 } as const
 export const WATCH_MIN_CHANGE_PERCENT = { fallback: 6, min: 0, max: 100 } as const
 
+// ── App settings (sent to the phone, so a change needs no new build) ────────
+/**
+ * How replies reach the glasses and which microphone listens:
+ *  music         glasses microphone; a reply plays like a song, nobody listens meanwhile
+ *  musicPhoneMic glasses microphone; a reply plays like a song, the iPhone listens for "stop" meanwhile
+ *  phoneMic      always the iPhone microphone, the glasses only play (the connection is never switched)
+ *  call          everything over the phone-call connection
+ */
+export const SOUND_METHODS = ['music', 'musicPhoneMic', 'phoneMic', 'call'] as const
+export const DROP_GRACE_SECONDS = { fallback: 20, min: 0, max: 300 } as const
+export const FOLLOW_UP_SECONDS = { fallback: 8, min: 3, max: 60 } as const
+/** How long the app stays awake off screen while the PC cannot be reached */
+export const AWAKE_MINUTES = { fallback: 10, min: 0, max: 60 } as const
+export const MAX_APP_LOG_LINES = 500
+export const MAX_APP_LOG_LINE_CHARS = 300
+export const MAX_APP_LOG_BYTES = 2 * BYTES_PER_MB
+
 // ── Spoken confirmation ────────────────────────────────────────────────────
 /** The only word that approves a risky action. Anything else is a no. */
 export const CONFIRM_WORD = 'confirm'

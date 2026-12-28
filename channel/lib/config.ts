@@ -11,7 +11,7 @@ import { existsSync, readFileSync, realpathSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join, resolve, sep } from 'path'
 import {
-  WATCH_INTERVAL_SECONDS, WATCH_MAX_DIMENSION, WATCH_MIN_CHANGE_PERCENT, WATCH_TIMEOUT_MINUTES,
+  AWAKE_MINUTES, DROP_GRACE_SECONDS, FOLLOW_UP_SECONDS, SOUND_METHODS, WATCH_INTERVAL_SECONDS, WATCH_MAX_DIMENSION, WATCH_MIN_CHANGE_PERCENT, WATCH_TIMEOUT_MINUTES,
 } from './constants.ts'
 import { REPO_ROOT } from './paths.ts'
 import { cleanPhoneActions } from './phone-actions.ts'
@@ -28,12 +28,25 @@ export interface WatchConfig {
   readonly minChangePercent: number
 }
 
+export type SoundMethod = (typeof SOUND_METHODS)[number]
+
+/** Behaviour of the iPhone app that can be changed from the PC */
+export interface AppConfig {
+  readonly sound: SoundMethod
+  /** A shorter connection drop is not mentioned */
+  readonly dropGraceSeconds: number
+  /** After a reply, listen this long for a follow-up without the wake word */
+  readonly followUpSeconds: number
+  readonly awakeMinutes: number
+}
+
 export interface GlassesConfig {
   /** Folders voice-driven work may edit and run commands in (always includes this repository) */
   readonly allowedFolders: readonly string[]
   /** Where "save that" writes the photo and note */
   readonly saveFolder: string
   readonly watch: WatchConfig
+  readonly app: AppConfig
   /** phone_action kinds that are switched on; everything else is refused on the PC */
   readonly phoneActions: readonly PhoneActionName[]
 }
@@ -42,7 +55,7 @@ interface Range { readonly fallback: number; readonly min: number; readonly max:
 
 export const CONFIG_FILE = process.env.RAYBANCLAUDE_CONFIG || join(REPO_ROOT, 'glasses.config.json')
 /** Voice-driven work is only ever allowed below this folder (plus this repository). */
-export const PROJECTS_ROOT = join(homedir(), 'Projects')
+export const PROJECTS_ROOT = process.env.RAYBANCLAUDE_PROJECTS_ROOT || join(homedir(), 'Projects')
 const DEFAULT_SAVE_FOLDER = join(homedir(), 'Pictures', 'RayBanClaude')
 const IS_WINDOWS = process.platform === 'win32'
 
@@ -95,6 +108,7 @@ function parse(path: string): Record<string, unknown> {
 
 export function loadConfig(path: string = CONFIG_FILE, projectsRoot: string = PROJECTS_ROOT): GlassesConfig {
   const raw = parse(path)
+  const app = (raw.app && typeof raw.app === 'object' ? raw.app : {}) as Record<string, unknown> // checked: object
   const watch = (raw.watch && typeof raw.watch === 'object' ? raw.watch : {}) as Record<string, unknown> // checked: object
   return {
     allowedFolders: cleanFolders(raw.allowedFolders, projectsRoot),
@@ -104,6 +118,12 @@ export function loadConfig(path: string = CONFIG_FILE, projectsRoot: string = PR
       timeoutMinutes: clamp(watch.timeoutMinutes, WATCH_TIMEOUT_MINUTES),
       maxDimension: Math.round(clamp(watch.maxDimension, WATCH_MAX_DIMENSION)),
       minChangePercent: clamp(watch.minChangePercent, WATCH_MIN_CHANGE_PERCENT),
+    },
+    app: {
+      sound: SOUND_METHODS.find(method => method === app.sound) ?? SOUND_METHODS[0],
+      dropGraceSeconds: clamp(app.dropGraceSeconds, DROP_GRACE_SECONDS),
+      followUpSeconds: clamp(app.followUpSeconds, FOLLOW_UP_SECONDS),
+      awakeMinutes: clamp(app.awakeMinutes, AWAKE_MINUTES),
     },
     phoneActions: cleanPhoneActions(raw.phoneActions),
   }

@@ -12,6 +12,8 @@ export const TOKEN_FILE = join(STATE_DIR, '.channel-token')
 export const ENV_FILE = join(STATE_DIR, '.env')
 /** Camera frames wait here for a few seconds until Claude has looked at them */
 export const INBOX_DIR = join(STATE_DIR, 'inbox')
+/** Technical log of the iPhone app (events and times, never what was said) */
+export const APP_LOG_FILE = join(STATE_DIR, 'app-log.txt')
 /** Attachments Claude sends to the app */
 export const OUTBOX_DIR = join(STATE_DIR, 'outbox')
 /** Root of this repository (two levels above `channel/lib`) */

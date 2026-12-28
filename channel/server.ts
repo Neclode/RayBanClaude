@@ -24,7 +24,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import type { CallToolResult, Notification } from '@modelcontextprotocol/sdk/types.js'
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync,
+  appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'fs'
 import { platform } from 'os'
 import { basename, extname, join } from 'path'
@@ -34,11 +34,11 @@ import { renderSVG } from 'uqr'
 import * as C from './lib/constants.ts'
 import * as RX from './lib/patterns.ts'
 import { loadConfig } from './lib/config.ts'
-import type { WatchConfig } from './lib/config.ts'
+import type { AppConfig, SoundMethod, WatchConfig } from './lib/config.ts'
 import { writeGrant } from './lib/grants.ts'
 import { findTailscaleBindIp, findTailscaleName, isLocalRequest, phoneWarning } from './lib/network.ts'
 import { addFact, cleanMemoryItems, forgetFact, MEMORY_TOOLS, memoryBlock, memoryKey } from './lib/memory.ts'
-import { INBOX_DIR, OUTBOX_DIR, STATE_DIR, TOKEN_FILE } from './lib/paths.ts'
+import { APP_LOG_FILE, INBOX_DIR, OUTBOX_DIR, STATE_DIR, TOKEN_FILE } from './lib/paths.ts'
 import { configuredPort, PORT_KEY } from './lib/port.ts'
 import { runSelfCheck } from './lib/selfcheck.ts'
 import type { SelfCheck } from './lib/selfcheck.ts'
@@ -223,8 +223,16 @@ interface WatchWire {
   readonly min_change_percent: number
 }
 
+/** App settings as the app receives them. */
+interface AppWire {
+  readonly sound: SoundMethod
+  readonly drop_grace_seconds: number
+  readonly follow_up_seconds: number
+  readonly awake_minutes: number
+}
+
 type WireOut =
-  | { readonly type: 'status'; readonly status: 'connected'; readonly version: string; readonly confirm_word: string; readonly watch: WatchWire; readonly phone_actions: readonly PhoneActionName[] }
+  | { readonly type: 'status'; readonly status: 'connected'; readonly version: string; readonly confirm_word: string; readonly watch: WatchWire; readonly app: AppWire; readonly phone_actions: readonly PhoneActionName[] }
   | { readonly type: 'ack'; readonly id: string }
   | { readonly type: 'reply'; readonly id: string; readonly text: string; readonly reply_to?: string; readonly watch?: boolean; readonly files?: readonly Attachment[] }
   | { readonly type: 'edit'; readonly id: string; readonly text: string }
@@ -234,6 +242,8 @@ type WireOut =
   | ({ readonly type: 'phone_action'; readonly id: string } & PhoneActionPayload)
   | { readonly type: 'memory'; readonly op: 'add' | 'remove'; readonly items: readonly string[] }
   | ({ readonly type: 'watch' } & WatchWire)
+  | ({ readonly type: 'app_settings' } & AppWire)
+  | { readonly type: 'log_ack'; readonly count: number }
   | { readonly type: 'error'; readonly message: string }
 
 interface WsData { readonly ip: string; /** The app confirms every reply it received */ readonly acks: boolean }
@@ -360,6 +370,32 @@ setInterval(() => {
   })
 }, C.MS_PER_MINUTE).unref()
 setInterval(reloadToken, C.TOKEN_POLL_MS).unref()
+
+// ── App settings and app log ─────────────────────────────────────────────────
+function appWire(app: AppConfig): AppWire {
+  return { sound: app.sound, drop_grace_seconds: app.dropGraceSeconds, follow_up_seconds: app.followUpSeconds, awake_minutes: app.awakeMinutes }
+}
+
+const sentSettings = { key: JSON.stringify(loadConfig().app) }
+
+/** glasses.config.json changed: the phone gets the new settings right away. */
+function pushAppSettings(): void {
+  const { app } = loadConfig()
+  const key = JSON.stringify(app)
+  if (key === sentSettings.key) return
+  sentSettings.key = key
+  log(`⚙️ App settings sent to ${broadcast({ type: 'app_settings', ...appWire(app) })} app(s): ${key}`)
+}
+setInterval(pushAppSettings, C.TOKEN_POLL_MS).unref()
+
+function saveAppLog(raw: unknown): number {
+  if (!Array.isArray(raw)) return 0
+  const lines = raw.slice(0, C.MAX_APP_LOG_LINES)
+  const text = lines.map(line => `${cleanText(line, C.MAX_APP_LOG_LINE_CHARS).split(RX.LINE_BREAK).join(' ')}\n`).join('')
+  if (existsSync(APP_LOG_FILE) && statSync(APP_LOG_FILE).size > C.MAX_APP_LOG_BYTES) renameSync(APP_LOG_FILE, `${APP_LOG_FILE}.old`)
+  appendFileSync(APP_LOG_FILE, text)
+  return lines.length
+}
 
 // ── Camera frames: processed and discarded ───────────────────────────────────
 // Claude Code can only look at an image through a file. So a frame is written to the
@@ -1214,6 +1250,7 @@ const WS_HANDLERS: Readonly<Record<string, WsHandler>> = {
   reply_ack: (_ws, m) => {
     if (typeof m.id === 'string') heldReplies.delete(m.id)
   },
+  log: (ws, m) => void ws.send(JSON.stringify({ type: 'log_ack', count: saveAppLog(m.lines) } satisfies WireOut)),
   watch_start: (_ws, m) => void startWatching(m.goal),
   watch_stop: () => stopWatching('user'),
   ping: () => undefined,
@@ -1270,7 +1307,7 @@ function serve(hostname: string): BunServer<WsData> {
         const config = loadConfig()
         ws.send(JSON.stringify({
           type: 'status', status: 'connected', version: C.VERSION, confirm_word: C.CONFIRM_WORD,
-          watch: watchWire(config.watch), phone_actions: config.phoneActions,
+          watch: watchWire(config.watch), app: appWire(config.app), phone_actions: config.phoneActions,
         } satisfies WireOut))
         resendMissed(ws)
       },

@@ -638,6 +638,34 @@ describe('Phone away when Claude answers', () => {
   })
 })
 
+describe('App settings and app log', () => {
+  const settings = (inbox: Record<string, unknown>[]) => inbox.filter(m => m.type === 'app_settings')
+
+  test('the phone gets the settings on connect and a change without a restart', async () => {
+    const { ws, inbox } = await openSocket()
+    const status = inbox.find(m => m.type === 'status')
+    expect(status?.app).toEqual({ sound: 'music', drop_grace_seconds: 20, follow_up_seconds: 8, awake_minutes: 10 })
+    writeFileSync(configFile, JSON.stringify({ ...baseConfig, phoneActions: ENABLED_ACTIONS, app: { sound: 'phoneMic', dropGraceSeconds: 45, followUpSeconds: 'x', awakeMinutes: 9999 } }))
+    const pushed = await waitFor(() => settings(inbox)[0], 'app_settings')
+    // nonsense falls back to the default, numbers are kept in range
+    expect(pushed).toEqual({ type: 'app_settings', sound: 'phoneMic', drop_grace_seconds: 45, follow_up_seconds: 8, awake_minutes: 60 })
+    writeFileSync(configFile, JSON.stringify({ ...baseConfig, phoneActions: ENABLED_ACTIONS, app: { sound: 'shout' } }))
+    expect((await waitFor(() => settings(inbox)[1], 'second app_settings')).sound).toBe('music')
+    ws.close()
+  })
+
+  test('log lines from the app end up in a file on the PC and are confirmed', async () => {
+    const { ws, inbox } = await openSocket()
+    ws.send(JSON.stringify({ type: 'log', lines: ['12:00:01.000 mic: started', `evil\u0007\nline ${'x'.repeat(1000)}`] }))
+    expect((await waitFor(() => inbox.find(m => m.type === 'log_ack'), 'log_ack')).count).toBe(2)
+    const lines = readFileSync(join(stateDir, 'app-log.txt'), 'utf8').trim().split('\n')
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toBe('12:00:01.000 mic: started')
+    expect(lines[1].length).toBeLessThanOrEqual(300)
+    ws.close()
+  })
+})
+
 describe('Token rotation', () => {
   test('a new token file takes effect without a restart and disconnects paired phones', async () => {
     const { ws } = await openSocket()
