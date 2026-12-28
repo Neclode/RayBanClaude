@@ -52,6 +52,8 @@ final class ClaudeBridge: NSObject, ObservableObject {
     var onMemory: ((_ op: String, _ items: [String]) -> Void)?
     var onServerError: ((String) -> Void)?
     var onWatch: ((WatchUpdate) -> Void)?
+    /// Settings chosen on the PC (sound method, waiting times)
+    var onAppSettings: (([String: Any]) -> Void)?
     /// The word that lets a risky action through, as the PC expects it
     private(set) var confirmWord = ConfirmWord.fallback
     /// Phone actions the PC has switched on ("phoneActions" in glasses.config.json)
@@ -68,6 +70,11 @@ final class ClaudeBridge: NSObject, ObservableObject {
     /// Set on 401/429 – then do not reconnect endlessly, leave the message in place
     private var authFailure: String?
     private var pingTimer: Timer?
+    private var logTimer: Timer?
+    /// Log lines are on their way to the PC and not confirmed yet
+    private var logInFlight = false
+    /// Replies already received – the PC repeats one if the confirmation got lost
+    private var seenReplies: [String] = []
     /// Longest pause between two reconnect attempts
     private let maxReconnectDelay: TimeInterval = 30
     /// WebSocket close code of the PC after the token was rotated
@@ -182,6 +189,7 @@ final class ClaudeBridge: NSObject, ObservableObject {
         urlSession = session
         var request = URLRequest(url: wsURL)
         request.setValue("Bearer \(config.channelToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("1", forHTTPHeaderField: "X-RayBanClaude-Acks") // every reply is confirmed (`reply_ack`)
         // Keep it short: if the PC is not at this address, the next one is tried right away
         request.timeoutInterval = 6
         let task = session.webSocketTask(with: request)
@@ -192,6 +200,8 @@ final class ClaudeBridge: NSObject, ObservableObject {
     }
 
     private func closeSocket() {
+        logTimer?.invalidate()
+        logTimer = nil
         pingTimer?.invalidate()
         pingTimer = nil
         webSocket?.cancel(with: .goingAway, reason: nil)
@@ -236,6 +246,9 @@ final class ClaudeBridge: NSObject, ObservableObject {
                 state = .connected
                 reconnectAttempts = 0
                 startPingTimer()
+                startLogTimer()
+                AppLog.shared.add("link", "connected")
+                if let app = json["app"] as? [String: Any] { onAppSettings?(app) }
                 if let word = json["confirm_word"] as? String, !word.isEmpty { confirmWord = word }
                 if let names = json["phone_actions"] as? [String] {
                     enabledPhoneActions = Set(names.compactMap(PhoneAction.Kind.init(rawValue:)))
@@ -245,6 +258,11 @@ final class ClaudeBridge: NSObject, ObservableObject {
             }
         case "watch":
             reportWatch(json)
+        case "app_settings":
+            onAppSettings?(json)
+        case "log_ack":
+            AppLog.shared.confirm(count: json["count"] as? Int ?? 0)
+            logInFlight = false
         case "ack":
             if let id = json["id"] as? String { onAck?(id) }
         case "reply":
@@ -252,8 +270,12 @@ final class ClaudeBridge: NSObject, ObservableObject {
                 guard let name = f["name"] as? String, let url = f["url"] as? String else { return nil }
                 return Attachment(name: name, path: url)
             }
+            let id = json["id"] as? String ?? UUID().uuidString
+            Task { try? await sendJSON(["type": "reply_ack", "id": id]) }
+            guard !seenReplies.contains(id) else { return }
+            seenReplies = seenReplies.suffix(50) + [id]
             onReply?(Reply(
-                id: json["id"] as? String ?? UUID().uuidString,
+                id: id,
                 text: json["text"] as? String ?? "",
                 replyTo: json["reply_to"] as? String,
                 attachments: files,
@@ -311,6 +333,7 @@ final class ClaudeBridge: NSObject, ObservableObject {
 
     private func connectionLost(reason: String? = nil) {
         let wasConnecting = state == .connecting
+        if state == .connected { AppLog.shared.add("link", "lost: \(reason ?? "closed")") }
         if wasConnecting {
             attemptFailures.append(AddressFailure(host: activeHost, reason: reason ?? "the connection was closed"))
         }
@@ -356,6 +379,21 @@ final class ClaudeBridge: NSObject, ObservableObject {
         }
         reconnectWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Hands the app log to the PC in small portions while connected
+    private func startLogTimer() {
+        logTimer?.invalidate()
+        logInFlight = false
+        logTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isConnected, !self.logInFlight else { return }
+                let lines = AppLog.shared.waiting()
+                guard !lines.isEmpty else { return }
+                self.logInFlight = true
+                try? await self.sendJSON(["type": "log", "lines": lines])
+            }
+        }
     }
 
     private func startPingTimer() {

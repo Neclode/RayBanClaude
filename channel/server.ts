@@ -274,6 +274,8 @@ type ReplyWire = Extract<WireOut, { type: 'reply' }>
 type PermissionWire = Extract<WireOut, { type: 'permission_request' }>
 
 const clients = new Set<Socket>()
+/** Recent questions, so one that is sent again after a drop does not reach Claude twice */
+const seenMessages = new Set<string>()
 /** Replies the phone has not confirmed yet – sent again when it reconnects (oldest first) */
 const heldReplies = new Map<string, { readonly wire: ReplyWire; readonly at: number }>()
 /** Read-backs still waiting for an answer – repeated when the phone reconnects */
@@ -972,6 +974,12 @@ function userContent(msg: Inbound): string {
 }
 
 function deliver(msg: Inbound): void {
+  if (seenMessages.has(msg.id)) {
+    broadcast({ type: 'ack', id: msg.id })
+    return
+  }
+  seenMessages.add(msg.id)
+  if (seenMessages.size > C.MAX_SEEN_MESSAGES) seenMessages.delete([...seenMessages][0])
   const content = msg.watch ? watchPrompt() : userContent(msg)
 
   // meta keys only from letters/digits/_ – Claude Code silently drops others

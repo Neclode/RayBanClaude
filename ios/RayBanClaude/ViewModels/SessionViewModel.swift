@@ -64,7 +64,7 @@ final class SessionViewModel: ObservableObject {
 
     let modeManager = ModeManager()
     let bridge: ClaudeBridge
-    let speechManager = SpeechManager()
+    let speechManager: SpeechManager
     let cameraManager = CameraManager()
     let rayBanManager = RayBanManager()
     let phoneActions = PhoneActionHandler()
@@ -86,8 +86,13 @@ final class SessionViewModel: ObservableObject {
     /// Runs while the connection is gone but may come back at once (photo transfer, change of network)
     private var dropTask: Task<Void, Never>?
     private var hasBeenConnected = false
-    /// A drop shorter than this is not mentioned, and the microphone stays on
-    private static let dropGraceSeconds: UInt64 = 20
+    /// Settings from the PC: sound method, waiting times
+    private(set) var tuning: AppTuning
+    /// Spoken as soon as the current reply is over or the user has finished talking
+    private var speechQueue: [String] = []
+    private var currentSpeech = ""
+    /// The question the PC has not confirmed yet – sent again after a reconnect
+    private var unconfirmed: ClaudeBridge.Outgoing?
     /// The photo Claude received last (for "Take a photo" → save to the photo library)
     private var lastPhoto: (data: Data, date: Date)?
     /// For this long the last photo still counts as "the photo from just now"
@@ -96,8 +101,6 @@ final class SessionViewModel: ObservableObject {
     private let ackTimeout: UInt64 = 10_000_000_000
     /// Without a reply from Claude, "Thinking" ends after this time
     private let replyTimeout: UInt64 = 180_000_000_000
-    /// After a reply, wait this long for a follow-up, then go back to the wake word
-    private let followUpTimeout: TimeInterval = 8
     /// After the double tap, wait this long for the question (as after "Hey Claude")
     private let gestureListenTimeout: TimeInterval = 7
     /// After a read-back, wait this long for "confirm"
@@ -105,8 +108,11 @@ final class SessionViewModel: ObservableObject {
     /// Question for the capture button – `VisionIntent` recognizes from it that a photo is needed
     static let gesturePhotoQuestion = "What do you see?"
 
-    init(config: ClaudeConfig = ClaudeConfig.load()) {
+    init(config: ClaudeConfig = ClaudeConfig.load(), speechManager: SpeechManager = SpeechManager(), tuning: AppTuning = .load()) {
         self.config = config
+        self.speechManager = speechManager
+        self.tuning = tuning
+        speechManager.audio.sound = tuning.sound
         self.bridge = ClaudeBridge(config: config)
         applyConfig()
         setupBindings()
@@ -219,9 +225,12 @@ final class SessionViewModel: ObservableObject {
 
         NotificationCenter.default.publisher(for: .audioInterruptionBegan)
             .sink { [weak self] _ in
-                self?.speechManager.stopListening()
-                self?.speechManager.stopSpeaking()
-                if self?.isConnected == true { self?.state = .idle }
+                guard let self else { return }
+                // Say the interrupted reply again afterwards
+                if self.speechManager.isSpeaking, self.state == .speaking { self.speechQueue.insert(self.currentSpeech, at: 0) }
+                self.speechManager.stopListening()
+                self.speechManager.stopSpeaking()
+                if self.isConnected { self.state = .idle }
             }
             .store(in: &cancellables)
 
@@ -229,6 +238,21 @@ final class SessionViewModel: ObservableObject {
         NotificationCenter.default.publisher(for: .audioInterruptionEnded)
             .sink { [weak self] _ in self?.goIdle() }
             .store(in: &cancellables)
+    }
+
+    private func applyTuning(_ wire: [String: Any]) {
+        let updated = tuning.merging(wire)
+        guard updated != tuning else { return }
+        let soundChanged = updated.sound != tuning.sound
+        tuning = updated
+        tuning.save()
+        AppLog.shared.add("app", "settings from the PC: \(updated)")
+        guard soundChanged else { return }
+        speechManager.audio.sound = updated.sound
+        // Set the microphone up again with the new method
+        guard !speechManager.isSpeaking, speechManager.listenMode != .command else { return }
+        speechManager.releaseMicrophone()
+        goIdle()
     }
 
     private func bridgeStateChanged(_ bridgeState: ClaudeBridge.ConnectionState) {
@@ -256,8 +280,9 @@ final class SessionViewModel: ObservableObject {
     /// Most drops last a second or two: keep listening quietly, speak up only when it takes longer.
     private func waitForReconnect() {
         guard dropTask == nil else { return }
+        let grace = tuning.dropGraceSeconds
         dropTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: Self.dropGraceSeconds * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(grace * 1_000_000_000))
             guard !Task.isCancelled, let self, !self.isConnected else { return }
             self.hasBeenConnected = false
             self.dropTask = nil
@@ -271,6 +296,8 @@ final class SessionViewModel: ObservableObject {
         guard !announcedUnreachable else { return }
         announcedUnreachable = true
         announce(Self.unreachableAnnouncement)
+        // In your pocket iOS would suspend the app now, and it could never reconnect
+        if config.wakeWordEnabled, config.listenWhenLocked { speechManager.stayAwake(minutes: tuning.awakeMinutes) }
     }
 
     private func connectionDown() {
@@ -285,10 +312,13 @@ final class SessionViewModel: ObservableObject {
     private func setupBridgeCallbacks() {
         bridge.onConnected = { [weak self] in
             guard let self else { return }
-            try? AudioSessionManager.shared.configureForVoiceChat()
+            // Not in the middle of a reply: call mode would silence it
+            if !self.speechManager.isSpeaking { try? self.speechManager.audio.configureForVoiceChat() }
             self.syncMemory() // Claude on the PC gets the memory list with the first message
             if !self.activeSource.isRunning { self.startActiveFrameSource() }
-            // A read-back survived a short drop: keep waiting for "confirm"
+            self.resendUnconfirmed()
+            // A read-back survived a short drop: keep waiting for "confirm" – and do not cut off a sentence
+            if self.speechManager.listenMode == .command { return }
             if self.awaitsConfirmation, !self.speechManager.isSpeaking {
                 self.startListening(noSpeechTimeout: self.confirmListenTimeout)
             } else {
@@ -302,6 +332,7 @@ final class SessionViewModel: ObservableObject {
             self.transcript[index].text = text
         }
         bridge.onAck = { [weak self] id in
+            if self?.unconfirmed?.id == id { self?.unconfirmed = nil }
             guard let self, let index = self.transcript.firstIndex(where: { $0.id == id }) else { return }
             self.transcript[index].delivered = true
             self.armWatchdog(replyTimeout: true)
@@ -321,6 +352,7 @@ final class SessionViewModel: ObservableObject {
             self?.finishProcessing()
         }
         bridge.onWatch = { [weak self] update in self?.applyWatch(update) }
+        bridge.onAppSettings = { [weak self] wire in self?.applyTuning(wire) }
     }
 
     private func setupSpeechCallbacks() {
@@ -330,6 +362,7 @@ final class SessionViewModel: ObservableObject {
         // "Stop" while Claude was speaking: quiet at once – and an open read-back counts as answered with no
         speechManager.onBargeInStop = { [weak self] in
             guard let self else { return }
+            self.speechQueue.removeAll()
             let open = self.pendingPermission
             self.dismissOpenAction()
             self.state = self.restingState
@@ -341,13 +374,15 @@ final class SessionViewModel: ObservableObject {
             self?.state = .listening
         }
         speechManager.onSpeechFinished = { [weak self] in
-            guard let self, self.state == .speaking else { return }
+            guard let self else { return }
+            if self.speakNext() { return }
+            guard self.state == .speaking else { return }
             // A read-back is open: listen for "confirm", whatever the follow-up setting says
             if self.awaitsConfirmation {
                 self.startListening(noSpeechTimeout: self.confirmListenTimeout)
             } else if self.config.autoListen && self.canTalk {
                 // Wait briefly for a follow-up – with the wake word, return to standby afterwards
-                self.startListening(noSpeechTimeout: self.config.wakeWordEnabled ? self.followUpTimeout : nil)
+                self.startListening(noSpeechTimeout: self.config.wakeWordEnabled ? self.tuning.followUpSeconds : nil)
             } else {
                 self.goIdle()
             }
@@ -390,6 +425,7 @@ final class SessionViewModel: ObservableObject {
     /// Back to the resting state – with the wake word, the app listens for "Hey Claude" again.
     func goIdle() {
         guard !speechManager.isSpeaking else { return }
+        if speakNext() { return }
         if (canTalk || dropTask != nil) && config.wakeWordEnabled {
             speechManager.enterStandby()
         } else {
@@ -403,6 +439,7 @@ final class SessionViewModel: ObservableObject {
     /// Locked or in your pocket: with pocket mode the app keeps listening through the glasses
     /// (background audio), otherwise it releases the microphone. Back in the foreground it resumes.
     func scenePhaseChanged(_ phase: ScenePhase) {
+        AppLog.shared.add("app", phase == .active ? "on screen" : phase == .background ? "off screen or locked" : "inactive")
         switch phase {
         case .background:
             if !config.listenWhenLocked {
@@ -558,6 +595,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func interruptSpeaking() {
+        speechQueue.removeAll()
         speechManager.stopSpeaking()
         state = restingState
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -584,6 +622,7 @@ final class SessionViewModel: ObservableObject {
             rayBanManager.prepareCapture() // Wake the camera before the question goes out
             Task { await sendText(Self.gesturePhotoQuestion) }
         case .cancel:
+            speechQueue.removeAll()
             speechManager.stopSpeaking()
             speechManager.stopListening()
             goIdle()
@@ -625,6 +664,9 @@ final class SessionViewModel: ObservableObject {
             goIdle()
             return
         }
+        currentTranscription = ""
+        // A short drop: hold the question until the connection is back
+        while !isConnected, dropTask != nil { try? await Task.sleep(nanoseconds: 100_000_000) }
         guard isConnected else {
             errorMessage = "Not connected to the PC"
             announce(Self.unreachableAnnouncement)
@@ -639,18 +681,34 @@ final class SessionViewModel: ObservableObject {
         goIdle() // while Claude is thinking, the app keeps responding to "Hey Claude"
         // Like Meta AI: photo only if the question needs one – otherwise the camera stays off
         let image = VisionIntent.needsImage(text) ? await photoForQuestion() : nil
+        let message = ClaudeBridge.Outgoing(id: id, text: text, source: activeFrameSource, mode: modeManager.activeMode, image: image)
+        unconfirmed = message
+        AppLog.shared.add("ask", "\(text.count) characters\(image == nil ? "" : ", with photo")")
+        await deliver(message)
+    }
+
+    private func deliver(_ message: ClaudeBridge.Outgoing) async {
         do {
             armWatchdog(replyTimeout: false)
-            try await bridge.send(.init(id: id, text: text, source: activeFrameSource, mode: modeManager.activeMode, image: image))
+            try await bridge.send(message)
         } catch {
+            guard dropTask == nil else { return } // sent again as soon as the connection is back
             errorMessage = error.localizedDescription
             finishProcessing()
         }
     }
 
+    /// The connection broke before the PC confirmed the question. The PC ignores one it already has.
+    private func resendUnconfirmed() {
+        guard let message = unconfirmed, isProcessing else { return }
+        AppLog.shared.add("ask", "sent again after a drop")
+        Task { await deliver(message) }
+    }
+
     private func run(_ command: VoiceCommand) async {
         switch command {
         case .stop:
+            speechQueue.removeAll()
             speechManager.stopSpeaking()
             goIdle()
         case .startWatching(let goal):
@@ -829,10 +887,27 @@ final class SessionViewModel: ObservableObject {
         if speechManager.listenMode != .command, !awaitsConfirmation, !speechManager.isSpeaking { speak(reply.text) }
     }
 
+    /// One after the other: a new reply neither cuts off the current one nor the user in mid-sentence.
     private func speak(_ text: String) {
+        let userIsTalking = speechManager.listenMode == .command && !speechManager.transcribedText.isEmpty
+        guard !speechManager.isSpeaking, !userIsTalking else {
+            speechQueue.append(text)
+            return
+        }
+        speakNow(text)
+    }
+
+    private func speakNow(_ text: String) {
         speechManager.stopListening()
         state = .speaking
+        currentSpeech = text
         speechManager.speak(text)
+    }
+
+    private func speakNext() -> Bool {
+        guard !speechQueue.isEmpty else { return false }
+        speakNow(speechQueue.removeFirst())
+        return true
     }
 
     /// A short spoken notice that expects no answer (e.g. "PC unreachable")
@@ -847,6 +922,7 @@ final class SessionViewModel: ObservableObject {
         watchdog?.cancel()
         watchdog = nil
         isProcessing = false
+        unconfirmed = nil
         if state == .thinking { state = restingState }
     }
 
@@ -857,10 +933,14 @@ final class SessionViewModel: ObservableObject {
         watchdog = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled, let self, self.isProcessing else { return }
+            // In a short drop the question is sent again on reconnect; a long one ends the waiting itself
+            if !replyTimeout, self.dropTask != nil { return }
             self.errorMessage = replyTimeout
                 ? "No reply from Claude – is Claude Code still running? Check the terminal for approvals."
                 : "Message did not arrive – is Claude Code running with the channel?"
             self.finishProcessing()
+            // Hands-free nobody sees the screen
+            if !replyTimeout { self.speak("That did not reach the PC. Please ask again.") }
         }
     }
 
@@ -869,6 +949,8 @@ final class SessionViewModel: ObservableObject {
     private func handleCaptureRequest(id: String, reason: String?) async {
         notice = "📸 Claude is taking a photo" + (reason.map { ": \($0)" } ?? "")
         UINotificationFeedbackGenerator().notificationOccurred(.success)
+        // The camera switches the glasses to call mode, which would silence a reply that is still playing
+        for _ in 0..<150 where speechManager.isSpeaking { try? await Task.sleep(nanoseconds: 100_000_000) }
         let photo = await takePhoto()
         if photo == nil { notice = "Photo not possible – glasses ready?" }
         do {
@@ -941,6 +1023,7 @@ final class SessionViewModel: ObservableObject {
     private var awaitsConfirmation: Bool { pendingPermission != nil || phoneActions.confirmation != nil }
 
     private func handlePermissionRequest(_ request: PermissionRequest) {
+        guard pendingPermission?.id != request.id else { return } // repeated by the PC after a drop
         pendingPermission = request
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
         // Hands-free: read the action back in one sentence, then wait for the confirmation word.

@@ -116,6 +116,8 @@ export const WS_IDLE_TIMEOUT_SECONDS = 120
 export const HELD_REPLY_TTL_MINUTES = 30
 export const HELD_REPLY_TTL_MS = HELD_REPLY_TTL_MINUTES * MS_PER_MINUTE
 export const MAX_HELD_REPLIES = 20
+/** The app sends a question again when its confirmation got lost – this many recent ones are recognised */
+export const MAX_SEEN_MESSAGES = 100
 /** Header with which the app says that it confirms every reply it received (`reply_ack`). */
 export const ACKS_HEADER = 'x-raybanclaude-acks'
 export const PHONE_ACTION_TIMEOUT_MS = 25_000

@@ -610,6 +610,17 @@ describe('Phone away when Claude answers', () => {
     back.ws.close()
   })
 
+  test('a question sent again after a drop reaches Claude once but is confirmed again', async () => {
+    const question = JSON.stringify({ id: 'ios-again', text: 'Only once please', source: 'rayban' })
+    const { ws, inbox } = await openSocket(ACKS)
+    ws.send(question)
+    ws.send(question)
+    await waitFor(() => (inbox.filter(m => m.type === 'ack' && m.id === 'ios-again').length === 2 ? true : undefined), 'two acks')
+    await Bun.sleep(SETTLE_MS)
+    expect(received.filter(m => (m.params?.meta as Record<string, string> | undefined)?.message_id === 'ios-again')).toHaveLength(1)
+    ws.close()
+  })
+
   test('an app without acknowledgements never hears an answer twice', async () => {
     const { ws, inbox } = await openSocket()
     await reply('Old app.')

@@ -12,6 +12,9 @@ struct RayBanClaudeApp: App {
     @StateObject private var viewModel: SessionViewModel
 
     init() {
+        AppLog.recordCrashes()
+        AppLog.recordSleep()
+        AppLog.shared.add("app", "started, build \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") ?? "?")")
         // The DAT SDK must be configured before any access to Wearables.shared
         do {
             try Wearables.configure()

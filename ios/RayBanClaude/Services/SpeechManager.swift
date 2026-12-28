@@ -88,18 +88,12 @@ final class SpeechManager: NSObject, ObservableObject {
     /// Words of the reply currently being spoken – the microphone may pick them up from the speakers
     private var spokenWords: Set<String> = []
 
-    private var speechRecognizer: SFSpeechRecognizer?
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
-    /// Recording runs continuously (also with the iPhone locked) – only the recognition switches.
-    /// It used to be stopped after every sentence; in the background iOS then won't let it restart.
-    private let audioEngine = AVAudioEngine()
-    private let keepAwake = KeepAwakeRecorder()
-    private let sink = RecognitionSink()
-    private var tapInstalled = false
+    private let microphone: any Microphone
+    private let recognizer: any Recognizer
+    private let voice: any Voice
+    private let keepAwake: any KeepAwake
+    let audio: any AudioRouting
     private var languageCode: String = ClaudeConfig.defaultLanguage
-
-    private let appleSynthesizer = AVSpeechSynthesizer()
 
     private var silenceTimer: Timer?
     private var noSpeechTimer: Timer?
@@ -111,6 +105,12 @@ final class SpeechManager: NSObject, ObservableObject {
     /// Every recognition session gets a number – callbacks from old sessions are ignored
     private var generation = 0
     private var standbyRetries = 0
+    private var standbySince = Date.distantPast
+    /// Waiting time of the current command listening, for a restart after a route change
+    private var commandTimeout: TimeInterval?
+    private var commandRetries = 0
+    /// Ends a reply whose end iOS never reported
+    private var speakingGuard: Task<Void, Never>?
 
     /// Restart standby regularly: recognition via Apple's servers is limited to about a minute;
     /// on-device the limit doesn't apply – then less often (otherwise the text grows endlessly, and in the
@@ -119,15 +119,27 @@ final class SpeechManager: NSObject, ObservableObject {
     private let onDeviceStandbyRefreshInterval: TimeInterval = 240
     /// How long to wait for the command after the wake word
     private let wakeCommandTimeout: TimeInterval = 7
+    /// A Bluetooth route settles within a second or two – until then, starting the microphone fails
+    private let retryDelay: TimeInterval = 0.3
+    private let maxCommandRetries = 15
+    /// Standby that ran this long was fine: the next restart is quick again
+    private let healthyStandby: TimeInterval = 10
+    /// Slow speech is about ten characters per second, plus a pause for Bluetooth
+    private let speakingBase: Double
+    private let speakingPerCharacter = 0.12
 
-    override init() {
+    init(hardware: SpeechHardware? = nil, speakingBase: Double = 15) {
+        let hardware = hardware ?? .system()
+        microphone = hardware.microphone
+        recognizer = hardware.recognizer
+        voice = hardware.voice
+        keepAwake = hardware.keepAwake
+        audio = hardware.audio
+        self.speakingBase = speakingBase
         super.init()
-        appleSynthesizer.delegate = self
+        voice.onFinished = { [weak self] in self?.finishSpeaking() }
+        microphone.onRouteChange = { [weak self] in self?.routeChanged() }
         setLanguage(languageCode)
-        // Glasses connected/disconnected, phone call, etc.: the input format changes, the recording must be set up again
-        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.engineConfigurationChanged() }
-        }
     }
 
     // MARK: Settings
@@ -135,7 +147,7 @@ final class SpeechManager: NSObject, ObservableObject {
     /// Language for recognition and voice (used to be fixed to English – German was not understood).
     func setLanguage(_ code: String) {
         languageCode = code
-        speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: code))
+        recognizer.setLanguage(code)
     }
 
     func setPauseThreshold(_ threshold: TimeInterval) {
@@ -170,20 +182,15 @@ final class SpeechManager: NSObject, ObservableObject {
         if isSpeaking && mode != .bargeIn { stopSpeaking() }
         stopListening()
 
-        guard let recognizer = speechRecognizer, recognizer.isAvailable else {
-            throw SpeechError.recognizerUnavailable(languageCode)
+        guard recognizer.isAvailable else { throw SpeechError.recognizerUnavailable(languageCode) }
+        if mode == .command { commandTimeout = noSpeechTimeout }
+        do {
+            try startMicrophone()
+        } catch where mode == .command && commandRetries < maxCommandRetries {
+            retryCommand()
+            return
         }
-        try ensureEngineRunning()
-
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
-        request.contextualStrings = WakeWord.contextualStrings
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true // Privacy: speech does not leave the iPhone
-        }
-        recognitionRequest = request
-        sink.set(request)
+        commandRetries = 0
 
         generation += 1
         let session = generation
@@ -193,7 +200,8 @@ final class SpeechManager: NSObject, ObservableObject {
         listenMode = mode
 
         if mode == .standby {
-            let interval = request.requiresOnDeviceRecognition ? onDeviceStandbyRefreshInterval : standbyRefreshInterval
+            standbySince = Date()
+            let interval = recognizer.isOnDevice ? onDeviceStandbyRefreshInterval : standbyRefreshInterval
             standbyRefreshTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.generation == session, self.listenMode == .standby else { return }
@@ -204,14 +212,29 @@ final class SpeechManager: NSObject, ObservableObject {
             startNoSpeechTimer(noSpeechTimeout, session: session)
         }
 
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            let text = result?.bestTranscription.formattedString
-            let isFinal = result?.isFinal ?? false
-            let failed = error != nil
-            Task { @MainActor [weak self] in
-                guard let self, self.generation == session, self.listenMode != nil else { return }
-                if let text { self.handleTranscript(text, isFinal: isFinal) }
-                if failed && !self.pauseHandled { self.handleRecognitionEnd() }
+        recognizer.begin { [weak self] text, isFinal, ended in
+            guard let self, self.generation == session, self.listenMode != nil else { return }
+            if let text { self.handleTranscript(text, isFinal: isFinal) }
+            if ended && !self.pauseHandled { self.handleRecognitionEnd() }
+        }
+    }
+
+    /// The route is still changing (the glasses switch between music and call mode after every reply):
+    /// the user is already being listened to as far as they know, so keep trying quietly.
+    private func retryCommand() {
+        commandRetries += 1
+        listenMode = .command
+        keepAwake.start()
+        let session = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
+            guard let self, self.generation == session, self.listenMode == .command else { return }
+            do {
+                try self.startListening(mode: .command, noSpeechTimeout: self.commandTimeout)
+            } catch {
+                self.commandRetries = 0
+                AppLog.shared.add("listen", "gave up after \(self.maxCommandRetries) attempts: \(error.localizedDescription)")
+                self.stopListening()
+                self.onListeningStopped?(nil)
             }
         }
     }
@@ -224,64 +247,51 @@ final class SpeechManager: NSObject, ObservableObject {
         noSpeechTimer = nil
         standbyRefreshTimer?.invalidate()
         standbyRefreshTimer = nil
-        sink.set(nil) // recording continues but no longer goes to any recognition
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
-        recognitionTask?.cancel()
-        recognitionTask = nil
+        recognizer.end() // recording continues but no longer goes to any recognition
         listenMode = nil
         transcribedText = ""
     }
 
     // MARK: Recording (runs continuously while listening)
 
-    /// Start recording if it isn't running yet – with the format of the active route
-    /// (iPhone 48 kHz, glasses/HFP 8–16 kHz).
-    private func ensureEngineRunning() throws {
-        try AudioSessionManager.shared.configureForVoiceChat()
-        if !tapInstalled {
-            if !audioEngine.isRunning { audioEngine.reset() } // forget the format of the previous route
-            let inputNode = audioEngine.inputNode
-            let format = inputNode.outputFormat(forBus: 0)
-            // While the route is changing the two rates differ, and installTap then ends the app with an exception
-            // that Swift cannot catch (crash in build 15)
-            guard format.channelCount > 0, format.sampleRate > 0, format.sampleRate == inputNode.inputFormat(forBus: 0).sampleRate else {
-                throw SpeechError.inputNotReady
-            }
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [sink] buffer, _ in
-                sink.append(buffer)
-            }
-            tapInstalled = true
-        }
-        if !audioEngine.isRunning {
-            audioEngine.prepare()
-            try audioEngine.start()
-        }
+    /// Start recording if it isn't running yet
+    private func startMicrophone() throws {
+        if speaksOverGlasses { try audio.configureForGlassesPlayback() } else { try audio.configureForVoiceChat() }
+        try microphone.start { [recognizer] buffer in recognizer.append(buffer) }
         keepAwake.stop() // the real recording has taken over
     }
 
     /// Release the microphone completely (no wake word, app disconnected) – the orange dot disappears too
     func releaseMicrophone() {
         stopListening()
-        if audioEngine.isRunning { audioEngine.stop() }
-        if tapInstalled {
-            audioEngine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
+        microphone.stop()
+        keepAwake.stop()
+    }
+
+    /// The PC is gone but may come back: stay awake off screen for a while, otherwise iOS suspends the app
+    /// and it cannot reconnect.
+    func stayAwake(minutes: Double) {
+        guard minutes > 0 else { return }
+        keepAwake.start()
+        keepAwake.stop(after: minutes * 60)
     }
 
     /// Route or format changed – set up recording again and continue where we left off
-    private func engineConfigurationChanged() {
+    private func routeChanged() {
         let mode = listenMode
-        if tapInstalled {
-            audioEngine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-        if audioEngine.isRunning { audioEngine.stop() }
+        let nothingHeard = transcribedText.isEmpty
+        microphone.stop()
         switch mode {
         case .standby: enterStandby()
-        case .command: handleRecognitionEnd()
-        case .bargeIn: stopListening()
+        case .command:
+            guard nothingHeard else { return handleRecognitionEnd() }
+            stopListening()
+            retryCommand()
+        case .bargeIn:
+            stopListening()
+            guard speaksOverGlasses else { break }
+            keepAwake.start()
+            listenForInterruption()
         case nil: break
         }
     }
@@ -351,9 +361,11 @@ final class SpeechManager: NSObject, ObservableObject {
 
     /// Restart standby with a growing pause if recognition fails repeatedly
     private func scheduleStandbyRestart() {
+        if listenMode == .standby, Date().timeIntervalSince(standbySince) > healthyStandby { standbyRetries = 0 }
         stopListening()
+        if !microphone.isRunning { keepAwake.start() } // off screen, a pause without recording would suspend the app
         standbyRetries += 1
-        let delay = min(0.3 * Double(standbyRetries), 5.0)
+        let delay = min(retryDelay * Double(standbyRetries), 5.0)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.listenMode == nil, !self.isSpeaking, self.wakeWordEnabled else { return }
             self.enterStandby()
@@ -400,134 +412,81 @@ final class SpeechManager: NSObject, ObservableObject {
         stopSpeaking()
         isSpeaking = true
         spokenWords = Set(VoiceCommand.words(in: text))
-        // Over the glasses the microphone is off while Claude speaks (see configureForGlassesPlayback), so there is
-        // no voice barge-in – the stop button interrupts. Listening resumes afterwards.
-        speaksOverGlasses = AudioSessionManager.shared.isBluetoothConnected
+        // Over the glasses a reply plays like music (see configureForGlassesPlayback); their microphone is off meanwhile
+        speaksOverGlasses = audio.isBluetoothConnected && audio.sound != .call
+        AppLog.shared.add("speak", "\(text.count) characters, \(speaksOverGlasses ? "glasses, \(audio.sound.rawValue)" : "call mode or iPhone")")
         if speaksOverGlasses {
-            keepAwake.start()
-            releaseMicrophone()
+            stopListening()
+            if audio.sound != .phoneMic { microphone.stop() }
+            if !microphone.isRunning { keepAwake.start() }
+            try? audio.configureForGlassesPlayback()
+        } else {
+            try? audio.configureForVoiceChat()
         }
-        speakWithApple(text, overGlasses: speaksOverGlasses)
-        guard bargeInEnabled, !speaksOverGlasses else { return }
+        voice.speak(text, language: languageCode)
+        guardSpeaking(text)
+        listenForInterruption()
+    }
+
+    private func listenForInterruption() {
+        guard bargeInEnabled, isSpeaking, !speaksOverGlasses || audio.sound != .music else { return }
         do {
             try startListening(mode: .bargeIn)
         } catch {
-            print("[Speech] Barge-in listening not available: \(error.localizedDescription)")
+            guard speaksOverGlasses else { return }
+            // The switch to music mode takes a moment
+            let session = generation
+            DispatchQueue.main.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
+                guard let self, self.generation == session, self.speaksOverGlasses else { return }
+                self.listenForInterruption()
+            }
+        }
+    }
+
+    /// iOS does not always report the end of a reply (glasses folded, phone call) – the app would stay on “Speaking” for good
+    private func guardSpeaking(_ text: String) {
+        let limit = speakingBase + Double(text.count) * speakingPerCharacter
+        speakingGuard = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.isSpeaking else { return }
+            AppLog.shared.add("speak", "no end reported after \(Int(limit)) s – going on")
+            self.voice.stop()
+            self.finishSpeaking()
         }
     }
 
     /// - Parameter keepListening: the running recognition goes on (the wake word interrupted the reply)
     func stopSpeaking(keepListening: Bool = false) {
+        speakingGuard?.cancel()
         AudioDataPlayer.shared.stop()
-        if appleSynthesizer.isSpeaking { appleSynthesizer.stopSpeaking(at: .immediate) }
+        voice.stop()
         isSpeaking = false
-        endGlassesSpeech()
+        speaksOverGlasses = false
         if !keepListening && listenMode == .bargeIn { stopListening() }
     }
 
+    /// `keepAwake` goes on until the next listening has the microphone or it is released
     private func finishSpeaking() {
         guard isSpeaking else { return }
+        speakingGuard?.cancel()
         isSpeaking = false
-        endGlassesSpeech()
+        speaksOverGlasses = false
+        AppLog.shared.add("speak", "finished")
         if listenMode == .bargeIn { stopListening() }
         onSpeechFinished?()
-    }
-
-    /// `keepAwake` goes on until the next listening has the microphone, at the latest a few seconds from now
-    private func endGlassesSpeech() {
-        guard speaksOverGlasses else { return }
-        speaksOverGlasses = false
-        keepAwake.stop(after: 5)
-    }
-
-    private func speakWithApple(_ text: String, overGlasses: Bool) {
-        if overGlasses {
-            try? AudioSessionManager.shared.configureForGlassesPlayback()
-        } else {
-            try? AudioSessionManager.shared.configureForVoiceChat()
-        }
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = Self.bestVoice(for: languageCode)
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-        appleSynthesizer.speak(utterance)
-    }
-
-    /// Best installed voice for the language (Premium > Enhanced > Standard)
-    private static func bestVoice(for code: String) -> AVSpeechSynthesisVoice? {
-        let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == code }
-        return voices.first { $0.quality == .premium }
-            ?? voices.first { $0.quality == .enhanced }
-            ?? AVSpeechSynthesisVoice(language: code)
-    }
-}
-
-extension SpeechManager: AVSpeechSynthesizerDelegate {
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.finishSpeaking() }
-    }
-}
-
-/// Records into nowhere while a reply plays over the glasses: an app in the background that stops recording is
-/// suspended and may not start again. AVAudioRecorder copes with route changes, unlike a tap on AVAudioEngine.
-@MainActor
-final class KeepAwakeRecorder {
-    private var recorder: AVAudioRecorder?
-    private var stopTask: Task<Void, Never>?
-
-    func start() {
-        stopTask?.cancel()
-        guard recorder == nil else { return }
-        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1]
-        recorder = try? AVAudioRecorder(url: URL(fileURLWithPath: "/dev/null"), settings: settings)
-        recorder?.record()
-    }
-
-    func stop() {
-        stopTask?.cancel()
-        recorder?.stop()
-        recorder = nil
-    }
-
-    func stop(after seconds: UInt64) {
-        stopTask?.cancel()
-        stopTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
-            guard !Task.isCancelled else { return }
-            self?.stop()
-        }
-    }
-}
-
-/// Passes the audio buffers of the continuous recording on to the currently active recognition.
-/// Called from the audio thread – hence a lock instead of the main actor.
-final class RecognitionSink: @unchecked Sendable {
-    private let lock = NSLock()
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-
-    func set(_ request: SFSpeechAudioBufferRecognitionRequest?) {
-        lock.lock()
-        self.request = request
-        lock.unlock()
-    }
-
-    func append(_ buffer: AVAudioPCMBuffer) {
-        lock.lock()
-        let current = request
-        lock.unlock()
-        current?.append(buffer)
     }
 }
 
 enum SpeechError: LocalizedError {
     case recognizerUnavailable(String)
-    case inputNotReady
+    case inputNotReady(String)
 
     var errorDescription: String? {
         switch self {
         case .recognizerUnavailable(let code):
             return "Speech recognition for \(code) is not available – check the language in Settings"
-        case .inputNotReady:
-            return "Microphone not ready yet – please tap again"
+        case .inputNotReady(let reason):
+            return "Microphone not ready yet (\(reason))"
         }
     }
 }

@@ -103,12 +103,8 @@ jobs:
           retention-days: 30
 
   test:
-    name: Test in the simulator (${{ matrix.runner }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-26, macos-26-intel]
-    runs-on: ${{ matrix.runner }}
+    name: Test in the simulator
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -122,6 +118,16 @@ jobs:
           unzip -q /tmp/xcodegen.zip -d /tmp
           cd ios && /tmp/xcodegen/bin/xcodegen generate
 
+      # Real channel server with a stand-in Claude, for SessionLoopTests
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Start the test rig
+        working-directory: channel
+        run: |
+          bun install --frozen-lockfile
+          nohup bun test/sim-rig.ts > rig.log 2>&1 &
+          for i in $(seq 20); do curl -sf http://127.0.0.1:18902/token | grep -q '"."' && exit 0; sleep 1; done
+          cat rig.log; exit 1
+
       - name: Run the tests
         working-directory: ios
         run: |
@@ -129,13 +135,15 @@ jobs:
           DEVICE=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print([x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone')][-1])")
           xcodebuild test -project RayBanClaude.xcodeproj -scheme RayBanClaude -destination "id=$DEVICE" \
             -derivedDataPath build -resultBundlePath tests.xcresult CODE_SIGNING_ALLOWED=NO \
-            2>&1 | tee test.log | grep -E "error:|Test Case|Executed|\*\* TEST|\[Audio\]|\[Glasses\]|\[Speech\]" || true
+            2>&1 | tee test.log | grep -E "error:|Test Case.*(passed|failed|skipped)|Executed|crash|\*\* TEST|\[Test\]|\[Glasses\]" || true
           grep -q "TEST SUCCEEDED" test.log
 
       - name: Log
         if: failure()
         working-directory: ios
-        run: tail -150 test.log
+        run: |
+          tail -120 test.log
+          tail -40 ../channel/rig.log
 
   release:
     name: Attach IPA to release

@@ -7,10 +7,15 @@ import AVFoundation
 /// `.playAndRecord` + Bluetooth HFP and is not switched constantly afterwards –
 /// Meta advises against reconfiguring the AVAudioSession while a glasses session
 /// is open (otherwise it results in “Device unavailable”).
-final class AudioSessionManager {
+final class AudioSessionManager: AudioRouting {
     static let shared = AudioSessionManager()
 
     private let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
+
+    /// Chosen on the PC, see `SoundMethod`
+    var sound: SoundMethod = .music
+    /// Music mode is on: the glasses must not be pulled back into call mode
+    private var playsLikeMusic = false
 
     private init() {
         setupNotifications()
@@ -18,6 +23,8 @@ final class AudioSessionManager {
 
     /// Voice chat with Bluetooth microphone (glasses). Idempotent: changes nothing if already suitable.
     func configureForVoiceChat() throws {
+        guard sound != .phoneMic else { return try configureForGlassesPlayback() }
+        playsLikeMusic = false
         let session = AVAudioSession.sharedInstance()
         let alreadyConfigured = session.category == .playAndRecord
             && session.mode == .voiceChat
@@ -34,6 +41,7 @@ final class AudioSessionManager {
     /// an app that stops recording in the background is suspended and cannot start again.
     /// `configureForVoiceChat` returns to the glasses' microphone.
     func configureForGlassesPlayback() throws {
+        playsLikeMusic = true
         let session = AVAudioSession.sharedInstance()
         if session.mode == .voiceChat || session.category != .playAndRecord {
             try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])
@@ -117,9 +125,25 @@ final class AudioSessionManager {
     @objc private func handleRouteChange(notification: Notification) {
         guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        let route = AVAudioSession.sharedInstance().currentRoute
+        AppLog.shared.add("route", "\(Self.name(of: reason)): in \(route.inputs.map(\.portType.rawValue)), out \(route.outputs.map(\.portType.rawValue))")
+        guard !playsLikeMusic else { return }
         // Glasses (back) or route changed externally → take the glasses back
         if reason == .newDeviceAvailable || reason == .override || reason == .routeConfigurationChange {
             routeToBluetoothMicIfAvailable()
+        }
+    }
+
+    private static func name(of reason: AVAudioSession.RouteChangeReason) -> String {
+        switch reason {
+        case .newDeviceAvailable: return "device connected"
+        case .oldDeviceUnavailable: return "device gone"
+        case .categoryChange: return "mode switched"
+        case .override: return "override"
+        case .wakeFromSleep: return "wake"
+        case .noSuitableRouteForCategory: return "no route"
+        case .routeConfigurationChange: return "configuration"
+        default: return "reason \(reason.rawValue)"
         }
     }
 
@@ -128,13 +152,13 @@ final class AudioSessionManager {
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         switch type {
         case .began:
+            AppLog.shared.add("route", "interrupted (call, alarm, other app)")
             NotificationCenter.default.post(name: .audioInterruptionBegan, object: nil)
         case .ended:
-            let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            if AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume) {
-                try? configureForVoiceChat()
-                NotificationCenter.default.post(name: .audioInterruptionEnded, object: nil)
-            }
+            // Also without `.shouldResume`: that hint is meant for music players. This app has to listen again.
+            AppLog.shared.add("route", "interruption ended")
+            try? configureForVoiceChat()
+            NotificationCenter.default.post(name: .audioInterruptionEnded, object: nil)
         @unknown default:
             break
         }
