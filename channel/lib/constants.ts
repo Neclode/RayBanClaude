@@ -95,6 +95,12 @@ export const AUTH_LOCK_MS = AUTH_WINDOW_MS
 export const CAPTURE_TTL_MINUTES = 5
 export const CAPTURE_TTL_MS = CAPTURE_TTL_MINUTES * MS_PER_MINUTE
 export const WS_IDLE_TIMEOUT_SECONDS = 120
+/** An answer the phone has not confirmed is kept this long and sent again when the app reconnects. */
+export const HELD_REPLY_TTL_MINUTES = 30
+export const HELD_REPLY_TTL_MS = HELD_REPLY_TTL_MINUTES * MS_PER_MINUTE
+export const MAX_HELD_REPLIES = 20
+/** Header with which the app says that it confirms every reply it received (`reply_ack`). */
+export const ACKS_HEADER = 'x-raybanclaude-acks'
 export const PHONE_ACTION_TIMEOUT_MS = 25_000
 export const MAX_ACTION_RESULT_CHARS = 300
 

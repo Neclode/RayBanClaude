@@ -110,9 +110,9 @@ async function statusProbe(): Promise<void> {
   fetchStatus.watching = ((await (await authed('/api/status')).json()) as { watching: boolean }).watching
 }
 
-async function openSocket(): Promise<{ ws: WebSocket; inbox: Record<string, unknown>[] }> {
+async function openSocket(headers: Record<string, string> = {}): Promise<{ ws: WebSocket; inbox: Record<string, unknown>[] }> {
   const inbox: Record<string, unknown>[] = []
-  const ws = new WebSocket(`ws://127.0.0.1:${TEST_PORT}/ws`, { headers: { Authorization: `Bearer ${state.token}` } })
+  const ws = new WebSocket(`ws://127.0.0.1:${TEST_PORT}/ws`, { headers: { Authorization: `Bearer ${state.token}`, ...headers } })
   ws.onmessage = ev => inbox.push(JSON.parse(String(ev.data)))
   await waitFor(() => inbox.find(m => m.type === 'status'), 'WS-Status')
   return { ws, inbox }
@@ -562,6 +562,79 @@ describe('Memory', () => {
     expect(refused.isError).toBe(true)
     expect(inbox.some(m => m.type === 'memory')).toBe(false)
     ws.close()
+  })
+})
+
+describe('Phone away when Claude answers', () => {
+  const ACKS = { 'X-RayBanClaude-Acks': '1' }
+  const SETTLE_MS = 300
+  const reply = (text: string) => rpc('tools/call', { name: 'reply', arguments: { text } })
+  const replies = (inbox: Record<string, unknown>[]) => inbox.filter(m => m.type === 'reply').map(m => m.text)
+  const noPhone = async (): Promise<void> => {
+    const deadline = Date.now() + WAIT_MS
+    while (Date.now() < deadline) { // eslint-disable-line ts-patterns/no-loop-statements
+      if (((await (await authed('/api/status')).json()) as { clients: number }).clients === 0) return
+      await Bun.sleep(POLL_MS)
+    }
+    throw new Error('Timeout: phone still connected')
+  }
+
+  test('answers are held and delivered in order on reconnect, once', async () => {
+    await noPhone()
+    const first = await reply('First answer.')
+    expect(first.isError).toBeFalsy()
+    expect(JSON.stringify(first.content)).toContain('held')
+    await reply('Second answer.')
+    const { ws, inbox } = await openSocket(ACKS)
+    await waitFor(() => (replies(inbox).length === 2 ? true : undefined), 'held replies')
+    expect(replies(inbox)).toEqual(['First answer.', 'Second answer.'])
+    inbox.filter(m => m.type === 'reply').forEach(m => ws.send(JSON.stringify({ type: 'reply_ack', id: m.id })))
+    await Bun.sleep(SETTLE_MS)
+    ws.close()
+    const again = await openSocket(ACKS)
+    await Bun.sleep(SETTLE_MS)
+    expect(replies(again.inbox)).toEqual([])
+    again.ws.close()
+  })
+
+  test('an answer sent into a dead connection (never acknowledged) comes again with the same id', async () => {
+    const { ws, inbox } = await openSocket(ACKS)
+    await reply('Did you get this?')
+    const lost = await waitFor(() => inbox.find(m => m.type === 'reply'), 'reply')
+    ws.close()
+    const back = await openSocket(ACKS)
+    const again = await waitFor(() => back.inbox.find(m => m.type === 'reply'), 'repeated reply')
+    expect(again.id).toBe(lost.id)
+    back.ws.send(JSON.stringify({ type: 'reply_ack', id: again.id }))
+    await Bun.sleep(SETTLE_MS)
+    back.ws.close()
+  })
+
+  test('an app without acknowledgements never hears an answer twice', async () => {
+    const { ws, inbox } = await openSocket()
+    await reply('Old app.')
+    await waitFor(() => inbox.find(m => m.type === 'reply'), 'reply')
+    ws.close()
+    const back = await openSocket()
+    await Bun.sleep(SETTLE_MS)
+    expect(replies(back.inbox)).toEqual([])
+    back.ws.close()
+  })
+
+  test('a read-back asked while the phone was away is repeated on reconnect and can be confirmed', async () => {
+    await noPhone()
+    send({ method: 'notifications/claude/channel/permission_request', params: { request_id: 'tbxks', tool_name: 'Bash', description: 'Run the build', input_preview: 'make' } })
+    await Bun.sleep(SETTLE_MS)
+    const { ws, inbox } = await openSocket(ACKS)
+    const ask = await waitFor(() => inbox.find(m => m.type === 'permission_request'), 'repeated permission_request')
+    expect(ask.description).toBe('Run the build')
+    ws.send(JSON.stringify({ type: 'permission', request_id: 'tbxks', behavior: 'allow', phrase: 'confirm' }))
+    expect((await notification('notifications/claude/channel/permission', p => p.request_id === 'tbxks')).behavior).toBe('allow')
+    ws.close()
+    const again = await openSocket(ACKS)
+    await Bun.sleep(SETTLE_MS)
+    expect(again.inbox.some(m => m.type === 'permission_request')).toBe(false)
+    again.ws.close()
   })
 })
 

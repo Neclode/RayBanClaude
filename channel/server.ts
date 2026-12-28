@@ -236,7 +236,7 @@ type WireOut =
   | ({ readonly type: 'watch' } & WatchWire)
   | { readonly type: 'error'; readonly message: string }
 
-interface WsData { readonly ip: string }
+interface WsData { readonly ip: string; /** The app confirms every reply it received */ readonly acks: boolean }
 type Socket = ServerWebSocket<WsData>
 
 interface ActivityEntry {
@@ -260,8 +260,14 @@ interface Inbound {
 }
 
 type Timer = ReturnType<typeof setTimeout>
+type ReplyWire = Extract<WireOut, { type: 'reply' }>
+type PermissionWire = Extract<WireOut, { type: 'permission_request' }>
 
 const clients = new Set<Socket>()
+/** Replies the phone has not confirmed yet – sent again when it reconnects (oldest first) */
+const heldReplies = new Map<string, { readonly wire: ReplyWire; readonly at: number }>()
+/** Read-backs still waiting for an answer – repeated when the phone reconnects */
+const openReadBacks = new Map<string, PermissionWire>()
 /** Recent activity for the dashboard – in memory only, gone when the server stops */
 const activityLog: ActivityEntry[] = []
 const pendingCaptures = new Map<string, number>()     // request_id → timestamp
@@ -304,6 +310,38 @@ function broadcast(m: WireOut): number {
   return open.length
 }
 
+/** Sends a reply and keeps it until the phone has it: a socket can look open long after the phone is gone. */
+function sendReply(wire: ReplyWire): number {
+  const sent = broadcast(wire)
+  if (sent && ![...clients].some(ws => ws.data.acks)) return sent
+  heldReplies.set(wire.id, { wire, at: Date.now() })
+  if (heldReplies.size > C.MAX_HELD_REPLIES) dropHeldReply([...heldReplies.keys()][0], 'too many are waiting')
+  return sent
+}
+
+function dropHeldReply(id: string, why: string): void {
+  const held = heldReplies.get(id)
+  if (!held) return
+  heldReplies.delete(id)
+  logActivity({ direction: 'out', source: 'server', text: `⚠️ Never delivered (${why}): ${held.wire.text}` })
+  log(`⚠️ Reply ${id} was never delivered (${why})`)
+}
+
+/** Everything the phone missed while it was away. */
+function resendMissed(ws: Socket): void {
+  if (heldReplies.size) log(`→ ${heldReplies.size} held reply/replies sent again`)
+  heldReplies.forEach(({ wire }, id) => {
+    ws.send(JSON.stringify(wire))
+    if (!ws.data.acks) heldReplies.delete(id) // no confirmation will come
+  })
+  openReadBacks.forEach(wire => ws.send(JSON.stringify(wire)))
+}
+
+function askPhone(wire: PermissionWire): number {
+  openReadBacks.set(wire.request_id, wire)
+  return broadcast(wire)
+}
+
 function expireOld(map: Map<string, number>, ttlMs: number): void {
   const cutoff = Date.now() - ttlMs
   map.forEach((ts, id) => {
@@ -314,6 +352,12 @@ function expireOld(map: Map<string, number>, ttlMs: number): void {
 setInterval(() => {
   expireOld(pendingCaptures, C.CAPTURE_TTL_MS)
   expireOld(pendingPermissions, C.CAPTURE_TTL_MS)
+  openReadBacks.forEach((_wire, id) => {
+    if (!pendingPermissions.has(id) && !pendingConfirms.has(id)) openReadBacks.delete(id)
+  })
+  heldReplies.forEach(({ at }, id) => {
+    if (at < Date.now() - C.HELD_REPLY_TTL_MS) dropHeldReply(id, `${C.HELD_REPLY_TTL_MINUTES} minutes without a phone`)
+  })
 }, C.MS_PER_MINUTE).unref()
 setInterval(reloadToken, C.TOKEN_POLL_MS).unref()
 
@@ -471,12 +515,13 @@ function askConfirm(action: string, detail = ''): Promise<boolean> {
     pendingConfirms.set(id, resolve)
     setTimeout(() => {
       if (!pendingConfirms.delete(id)) return
+      openReadBacks.delete(id)
       broadcast({ type: 'permission_resolved', request_id: id, behavior: 'deny' })
       logActivity({ direction: 'in', source: 'confirm', text: `⌛ no answer – not confirmed (${id})` })
       resolve(false)
     }, C.CONFIRM_TIMEOUT_MS).unref()
   })
-  broadcast({ type: 'permission_request', request_id: id, tool_name: CONFIRM_TOOL_NAME, description: action, input_preview: detail })
+  askPhone({ type: 'permission_request', request_id: id, tool_name: CONFIRM_TOOL_NAME, description: action, input_preview: detail })
   logActivity({ direction: 'out', source: 'confirm', text: `🔐 Read back: ${action}` })
   return answer
 }
@@ -683,17 +728,19 @@ const TOOL_HANDLERS: Readonly<Record<string, (args: ToolArgs) => Promise<ToolRes
   async reply(args) {
     const text = cleanText(args.text, C.MAX_REPLY_CHARS)
     if (!text) throw new Error('text must not be empty')
-    requireClients()
     const id = nextId()
-    const files = stageAttachments(args.files)
     const replyTo = isValidId(args.reply_to) ? args.reply_to : undefined
     const isWatch = !!replyTo && replyTo === watch.busyId
-    const sent = broadcast({ type: 'reply', id, text, reply_to: replyTo, watch: isWatch || undefined, files: files.length ? files : undefined })
+    if (isWatch) requireClients() // a remark about a live picture is worthless later
+    const files = stageAttachments(args.files)
+    const wire: ReplyWire = { type: 'reply', id, text, reply_to: replyTo, watch: isWatch || undefined, files: files.length ? files : undefined }
+    const sent = isWatch ? broadcast(wire) : sendReply(wire)
     // Claude has seen the frame it is answering – it is not needed on disk any longer
     if (replyTo) discardFrame(replyTo)
     if (isWatch) clearWatchFrame()
     logActivity({ direction: 'out', source: 'claude', text })
     log(`→ Reply to ${sent} app(s): ${preview(text)}`)
+    if (!sent) return textResult(`held ${id} – the phone is not connected right now. It is delivered by itself when the app reconnects (within ${C.HELD_REPLY_TTL_MINUTES} minutes). Do not send it again.`)
     return textResult(`sent ${id}${files.length ? ` (${files.length} attachment(s))` : ''}`)
   },
 
@@ -815,7 +862,7 @@ mcp.fallbackNotificationHandler = async (n: Notification): Promise<void> => {
   }
   pendingPermissions.set(requestId, Date.now())
   const toolName = cleanText(p.tool_name, MAX_TOOL_NAME_CHARS)
-  const sent = broadcast({
+  const sent = askPhone({
     type: 'permission_request',
     request_id: requestId,
     tool_name: toolName,
@@ -849,6 +896,7 @@ function resolvePermission(rawId: unknown, rawVerdict: unknown, rawPhrase: unkno
   if (!readBack && !pendingPermissions.has(requestId)) throw new HttpError(C.HTTP_BAD_REQUEST, 'Unknown or expired permission request')
   pendingConfirms.delete(requestId)
   pendingPermissions.delete(requestId)
+  openReadBacks.delete(requestId)
   if (readBack) readBack(confirmed)
   else void mcp.notification({ method: PERMISSION_VERDICT_METHOD, params: { request_id: requestId, behavior: verdict } })
   broadcast({ type: 'permission_resolved', request_id: requestId, behavior: verdict })
@@ -1124,7 +1172,7 @@ async function handle(req: Request, server: BunServer<WsData>): Promise<Response
   if (url.pathname === '/ws') {
     const denied = checkToken(ctx)
     if (denied) return denied
-    if (server.upgrade(req, { data: { ip: ctx.ip } })) return undefined
+    if (server.upgrade(req, { data: { ip: ctx.ip, acks: req.headers.get(C.ACKS_HEADER) === ENABLED } })) return undefined
     return fail(C.HTTP_BAD_REQUEST, 'WebSocket upgrade failed')
   }
 
@@ -1162,6 +1210,9 @@ const WS_HANDLERS: Readonly<Record<string, WsHandler>> = {
     memory.enabled = m.enabled !== false
     setMemory(memory.enabled ? cleanMemoryItems(m.items) : [], false)
     log(`🧠 Memory from the app: ${memory.enabled ? `${memory.items.length} entries` : 'switched off'}`)
+  },
+  reply_ack: (_ws, m) => {
+    if (typeof m.id === 'string') heldReplies.delete(m.id)
   },
   watch_start: (_ws, m) => void startWatching(m.goal),
   watch_stop: () => stopWatching('user'),
@@ -1221,6 +1272,7 @@ function serve(hostname: string): BunServer<WsData> {
           type: 'status', status: 'connected', version: C.VERSION, confirm_word: C.CONFIRM_WORD,
           watch: watchWire(config.watch), phone_actions: config.phoneActions,
         } satisfies WireOut))
+        resendMissed(ws)
       },
       close(ws) {
         clients.delete(ws)
