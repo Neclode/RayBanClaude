@@ -88,9 +88,15 @@ final class SessionViewModel: ObservableObject {
     private var hasBeenConnected = false
     /// Settings from the PC: sound method, waiting times
     private(set) var tuning: AppTuning
+    private struct Speech {
+        let text: String
+        /// Read-back of a risky action. It can only be confirmed from the moment it is read out – never by a
+        /// "confirm" that was meant for something else.
+        var permission: PermissionRequest?
+    }
     /// Spoken as soon as the current reply is over or the user has finished talking
-    private var speechQueue: [String] = []
-    private var currentSpeech = ""
+    private var speechQueue: [Speech] = []
+    private var currentSpeech = Speech(text: "")
     /// The question the PC has not confirmed yet – sent again after a reconnect
     private var unconfirmed: ClaudeBridge.Outgoing?
     /// The photo Claude received last (for "Take a photo" → save to the photo library)
@@ -108,7 +114,8 @@ final class SessionViewModel: ObservableObject {
     /// Question for the capture button – `VisionIntent` recognizes from it that a photo is needed
     static let gesturePhotoQuestion = "What do you see?"
 
-    init(config: ClaudeConfig = ClaudeConfig.load(), speechManager: SpeechManager = SpeechManager(), tuning: AppTuning = .load()) {
+    init(config: ClaudeConfig = ClaudeConfig.load(), speechManager: SpeechManager? = nil, tuning: AppTuning = .load()) {
+        let speechManager = speechManager ?? SpeechManager()
         self.config = config
         self.speechManager = speechManager
         self.tuning = tuning
@@ -303,6 +310,7 @@ final class SessionViewModel: ObservableObject {
     private func connectionDown() {
         finishProcessing()
         pendingPermission = nil
+        speechQueue.removeAll { $0.permission != nil } // the PC asks again after the reconnect
         if isWatching { endWatching(reason: "disconnected") }
         guard state != .disconnected else { return }
         speechManager.releaseMicrophone()
@@ -343,6 +351,7 @@ final class SessionViewModel: ObservableObject {
         bridge.onPermissionRequest = { [weak self] request in self?.handlePermissionRequest(request) }
         bridge.onPermissionResolved = { [weak self] id in
             if self?.pendingPermission?.id == id { self?.pendingPermission = nil }
+            self?.speechQueue.removeAll { $0.permission?.id == id }
         }
         bridge.onPhoneAction = { [weak self] action in
             Task { await self?.handlePhoneAction(action) }
@@ -375,7 +384,7 @@ final class SessionViewModel: ObservableObject {
         }
         speechManager.onSpeechFinished = { [weak self] in
             guard let self else { return }
-            if self.speakNext() { return }
+            if !self.awaitsConfirmation, self.speakNext() { return }
             guard self.state == .speaking else { return }
             // A read-back is open: listen for "confirm", whatever the follow-up setting says
             if self.awaitsConfirmation {
@@ -888,20 +897,25 @@ final class SessionViewModel: ObservableObject {
     }
 
     /// One after the other: a new reply neither cuts off the current one nor the user in mid-sentence.
-    private func speak(_ text: String) {
-        let userIsTalking = speechManager.listenMode == .command && !speechManager.transcribedText.isEmpty
+    private func speak(_ text: String, permission: PermissionRequest? = nil) {
+        let speech = Speech(text: text, permission: permission)
+        let userIsTalking = speechManager.listenMode == .command && (!speechManager.transcribedText.isEmpty || awaitsConfirmation)
         guard !speechManager.isSpeaking, !userIsTalking else {
-            speechQueue.append(text)
+            speechQueue.append(speech)
             return
         }
-        speakNow(text)
+        speakNow(speech)
     }
 
-    private func speakNow(_ text: String) {
+    private func speakNow(_ speech: Speech) {
         speechManager.stopListening()
         state = .speaking
-        currentSpeech = text
-        speechManager.speak(text)
+        currentSpeech = speech
+        if let permission = speech.permission {
+            pendingPermission = permission
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        }
+        speechManager.speak(speech.text)
     }
 
     private func speakNext() -> Bool {
@@ -1023,13 +1037,12 @@ final class SessionViewModel: ObservableObject {
     private var awaitsConfirmation: Bool { pendingPermission != nil || phoneActions.confirmation != nil }
 
     private func handlePermissionRequest(_ request: PermissionRequest) {
-        guard pendingPermission?.id != request.id else { return } // repeated by the PC after a drop
-        pendingPermission = request
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        // Repeated by the PC after a drop
+        guard pendingPermission?.id != request.id, !speechQueue.contains(where: { $0.permission?.id == request.id }) else { return }
         // Hands-free: read the action back in one sentence, then wait for the confirmation word.
         // The word itself is not spoken here, so the microphone cannot pick it up from the speakers.
         let action = request.description.isEmpty ? "Claude wants to use \(request.toolName)." : request.description
-        speak("\(action) To go ahead, say the confirmation word.")
+        speak("\(action) To go ahead, say the confirmation word.", permission: request)
     }
 
     func answerPermission(_ request: PermissionRequest, allow: Bool) async {

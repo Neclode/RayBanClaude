@@ -125,7 +125,7 @@ jobs:
         run: |
           bun install --frozen-lockfile
           nohup bun test/sim-rig.ts > rig.log 2>&1 &
-          for i in $(seq 20); do curl -sf http://127.0.0.1:18902/token | grep -q '"."' && exit 0; sleep 1; done
+          for i in $(seq 20); do curl -sf http://127.0.0.1:18902/token | grep -qE '"[0-9a-f]{48}"' && exit 0; sleep 1; done
           cat rig.log; exit 1
 
       - name: Run the tests

@@ -33,13 +33,13 @@ final class SessionLoopTests: XCTestCase {
         return try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
     }
 
-    private func start(grace: Double = 20, speakingBase: Double = 15) async throws {
+    private func start(grace: Double = 20, speakingBase: Double = 15, pause: Double = 0.1) async throws {
         app?.disconnect()
         var config = ClaudeConfig()
         config.gatewayHost = "localhost"
         config.gatewayPort = 18901
         config.channelToken = try await rig("/token") as? String ?? ""
-        config.speechPauseThreshold = 0.1
+        config.speechPauseThreshold = pause
         var tuning = AppTuning()
         tuning.dropGraceSeconds = grace
         app = SessionViewModel(config: config, speechManager: SpeechManager(hardware: world.hardware, speakingBase: speakingBase), tuning: tuning)
@@ -136,6 +136,17 @@ final class SessionLoopTests: XCTestCase {
         try await waitUntil("read out", timeout: 15) { self.said.contains { $0.hasPrefix("Delete the build folder.") } }
         try await waitUntil("listening for confirm") { self.app.speechManager.listenMode == .command && self.world.say("confirm") }
         try await waitUntil("allowed") { (try await self.rig("/verdicts") as? [String: String])?["tbxkw"] == "allow" }
+    }
+
+    func testAnApprovalThatWasNotReadOutYetCannotBeConfirmed() async throws {
+        try await start(pause: 1.5)
+        try await waitUntil("listening") { self.world.say("Hey Claude, confirm") } // the user is in mid-sentence …
+        try await rig("/ask", ["id": "tbxkz", "text": "Push to GitHub."])          // … when the request arrives
+        try await waitUntil("read out") { self.said.contains { $0.hasPrefix("Push to GitHub.") } }
+        let early = (try await rig("/verdicts") as? [String: String])?["tbxkz"]
+        XCTAssertNil(early, "answered before it was read out")
+        try await waitUntil("listening for confirm") { self.app.speechManager.listenMode == .command && self.world.say("no thanks") }
+        try await waitUntil("denied") { (try await self.rig("/verdicts") as? [String: String])?["tbxkz"] == "deny" }
     }
 
     func testPhoneCallDuringAReply() async throws {
