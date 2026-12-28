@@ -83,6 +83,8 @@ final class SpeechManager: NSObject, ObservableObject {
     var wakeWordEnabled = false
     /// Keep listening while Claude speaks, so “stop” or “Hey Claude” can interrupt
     var bargeInEnabled = true
+    /// The current reply is played over the glasses in music mode
+    private var speaksOverGlasses = false
     /// Words of the reply currently being spoken – the microphone may pick them up from the speakers
     private var spokenWords: Set<String> = []
 
@@ -236,6 +238,10 @@ final class SpeechManager: NSObject, ObservableObject {
     /// (iPhone 48 kHz, glasses/HFP 8–16 kHz).
     private func ensureEngineRunning() throws {
         try AudioSessionManager.shared.configureForVoiceChat()
+        try startEngine()
+    }
+
+    private func startEngine() throws {
         if !tapInstalled {
             let inputNode = audioEngine.inputNode
             let format = inputNode.outputFormat(forBus: 0)
@@ -275,7 +281,7 @@ final class SpeechManager: NSObject, ObservableObject {
         case .standby: enterStandby()
         case .command: handleRecognitionEnd()
         case .bargeIn: stopListening()
-        case nil: break
+        case nil: if speaksOverGlasses { try? startEngine() }
         }
     }
 
@@ -395,10 +401,11 @@ final class SpeechManager: NSObject, ObservableObject {
         spokenWords = Set(VoiceCommand.words(in: text))
         // Over the glasses the microphone is off while Claude speaks (see configureForGlassesPlayback), so there is
         // no voice barge-in – the stop button interrupts. Listening resumes afterwards.
-        let overGlasses = AudioSessionManager.shared.isBluetoothConnected
-        if overGlasses { releaseMicrophone() }
-        speakWithApple(text, overGlasses: overGlasses)
-        guard bargeInEnabled, !overGlasses else { return }
+        speaksOverGlasses = AudioSessionManager.shared.isBluetoothConnected
+        if speaksOverGlasses { releaseMicrophone() }
+        speakWithApple(text, overGlasses: speaksOverGlasses)
+        if speaksOverGlasses { try? startEngine() } // nobody listens to it, it keeps the app awake (see configureForGlassesPlayback)
+        guard bargeInEnabled, !speaksOverGlasses else { return }
         do {
             try startListening(mode: .bargeIn)
         } catch {
@@ -411,14 +418,23 @@ final class SpeechManager: NSObject, ObservableObject {
         AudioDataPlayer.shared.stop()
         if appleSynthesizer.isSpeaking { appleSynthesizer.stopSpeaking(at: .immediate) }
         isSpeaking = false
+        endGlassesSpeech()
         if !keepListening && listenMode == .bargeIn { stopListening() }
     }
 
     private func finishSpeaking() {
         guard isSpeaking else { return }
         isSpeaking = false
+        endGlassesSpeech()
         if listenMode == .bargeIn { stopListening() }
         onSpeechFinished?()
+    }
+
+    /// The recording was set up for the iPhone's microphone – the next listening sets it up for the glasses again
+    private func endGlassesSpeech() {
+        guard speaksOverGlasses else { return }
+        speaksOverGlasses = false
+        releaseMicrophone()
     }
 
     private func speakWithApple(_ text: String, overGlasses: Bool) {

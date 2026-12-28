@@ -83,6 +83,11 @@ final class SessionViewModel: ObservableObject {
     /// "PC unreachable" was already said for the current outage
     private var announcedUnreachable = false
     static let unreachableAnnouncement = "PC unreachable."
+    /// Runs while the connection is gone but may come back at once (photo transfer, change of network)
+    private var dropTask: Task<Void, Never>?
+    private var hasBeenConnected = false
+    /// A drop shorter than this is not mentioned, and the microphone stays on
+    private static let dropGraceSeconds: UInt64 = 20
     /// The photo Claude received last (for "Take a photo" → save to the photo library)
     private var lastPhoto: (data: Data, date: Date)?
     /// For this long the last photo still counts as "the photo from just now"
@@ -232,17 +237,40 @@ final class SessionViewModel: ObservableObject {
         case .connected:
             errorMessage = nil
             announcedUnreachable = false
+            hasBeenConnected = true
+            dropTask?.cancel()
+            dropTask = nil
         case .failed(let message):
             errorMessage = message
-            connectionDown()
-            // Never fail silently: say it once per outage (the app keeps retrying on its own)
-            if !announcedUnreachable {
-                announcedUnreachable = true
-                announce(Self.unreachableAnnouncement)
-            }
-        case .disconnected, .connecting:
+            if hasBeenConnected { waitForReconnect() } else { showUnreachable() }
+        case .connecting:
+            if hasBeenConnected { waitForReconnect() } else { connectionDown() }
+        case .disconnected:
+            hasBeenConnected = false
+            dropTask?.cancel()
+            dropTask = nil
             connectionDown()
         }
+    }
+
+    /// Most drops last a second or two: keep listening quietly, speak up only when it takes longer.
+    private func waitForReconnect() {
+        guard dropTask == nil else { return }
+        dropTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.dropGraceSeconds * 1_000_000_000)
+            guard !Task.isCancelled, let self, !self.isConnected else { return }
+            self.hasBeenConnected = false
+            self.dropTask = nil
+            self.showUnreachable()
+        }
+    }
+
+    private func showUnreachable() {
+        connectionDown()
+        // Never fail silently: say it once per outage (the app keeps retrying on its own)
+        guard !announcedUnreachable else { return }
+        announcedUnreachable = true
+        announce(Self.unreachableAnnouncement)
     }
 
     private func connectionDown() {
@@ -260,7 +288,12 @@ final class SessionViewModel: ObservableObject {
             try? AudioSessionManager.shared.configureForVoiceChat()
             self.syncMemory() // Claude on the PC gets the memory list with the first message
             if !self.activeSource.isRunning { self.startActiveFrameSource() }
-            self.goIdle()
+            // A read-back survived a short drop: keep waiting for "confirm"
+            if self.awaitsConfirmation, !self.speechManager.isSpeaking {
+                self.startListening(noSpeechTimeout: self.confirmListenTimeout)
+            } else {
+                self.goIdle()
+            }
         }
         bridge.onMemory = { [weak self] op, items in self?.applyMemoryFromPC(op: op, items: items) }
         bridge.onReply = { [weak self] reply in self?.handleReply(reply) }
@@ -350,14 +383,14 @@ final class SessionViewModel: ObservableObject {
 
     /// Resting state without active recording: with wake word "Say Hey Claude", otherwise "Ready"
     private var restingState: SessionState {
-        guard canTalk else { return .disconnected }
+        guard canTalk || dropTask != nil else { return .disconnected }
         return config.wakeWordEnabled ? .standby : .idle
     }
 
     /// Back to the resting state – with the wake word, the app listens for "Hey Claude" again.
     func goIdle() {
         guard !speechManager.isSpeaking else { return }
-        if canTalk && config.wakeWordEnabled {
+        if (canTalk || dropTask != nil) && config.wakeWordEnabled {
             speechManager.enterStandby()
         } else {
             speechManager.releaseMicrophone() // without the wake word nobody needs the microphone
