@@ -92,14 +92,11 @@ final class SystemMicrophone: Microphone {
         guard !isRunning else { return }
         do {
             if !tapInstalled {
-                try Self.installTap(on: engine.inputNode, format: engine.inputNode.outputFormat(forBus: 0), onBuffer: onBuffer)
+                try Self.installTap(on: engine, onBuffer: onBuffer)
                 tapInstalled = true
             }
-            try Self.catchingExceptions { [engine] in
-                engine.prepare()
-                try engine.start()
-            }
-            AppLog.shared.add("mic", "started, \(Int(engine.inputNode.outputFormat(forBus: 0).sampleRate)) Hz")
+            if let reason = RBCStartEngine(engine) { throw SpeechError.inputNotReady(reason) }
+            AppLog.shared.add("mic", "started")
         } catch {
             AppLog.shared.add("mic", "start failed: \(error.localizedDescription)")
             // An engine that failed once can keep the format of the old route – begin with a new one
@@ -111,27 +108,13 @@ final class SystemMicrophone: Microphone {
 
     func stop() {
         guard tapInstalled || engine.isRunning else { return }
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+        if let reason = RBCStopEngine(engine) { AppLog.shared.add("mic", "stop failed: \(reason)") }
         tapInstalled = false
     }
 
-    /// While the route is changing the node's two rates differ, and `installTap` raises an exception (crash in build 15)
-    static func installTap(on node: AVAudioNode, format: AVAudioFormat, onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws {
-        guard format.channelCount > 0, format.sampleRate > 0 else { throw SpeechError.inputNotReady("no input") }
-        try catchingExceptions {
-            node.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in onBuffer(buffer) }
-        }
-    }
-
-    /// Turns an Objective-C exception into a Swift error – otherwise it ends the app
-    static func catchingExceptions(_ work: () throws -> Void) throws {
-        var failure: Error?
-        let exception = RBCCatchException {
-            do { try work() } catch { failure = error }
-        }
-        if let exception { throw SpeechError.inputNotReady(exception.reason ?? exception.name.rawValue) }
-        if let failure { throw SpeechError.inputNotReady(failure.localizedDescription) }
+    /// - Parameter format: only for tests; nil = the format of the active route
+    static func installTap(on engine: AVAudioEngine, format: AVAudioFormat? = nil, onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws {
+        if let reason = RBCInstallInputTap(engine, format, { buffer, _ in onBuffer(buffer) }) { throw SpeechError.inputNotReady(reason) }
     }
 }
 

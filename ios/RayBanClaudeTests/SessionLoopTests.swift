@@ -11,7 +11,6 @@ final class SessionLoopTests: XCTestCase {
 
     override func setUp() async throws {
         world = FakeAudioWorld()
-        try await rig("/settings", [:])
         try await start()
     }
 
@@ -35,14 +34,13 @@ final class SessionLoopTests: XCTestCase {
 
     private func start(grace: Double = 20, speakingBase: Double = 15, pause: Double = 0.1) async throws {
         app?.disconnect()
+        try await rig("/settings", ["dropGraceSeconds": grace]) // the PC decides, its settings arrive on connect
         var config = ClaudeConfig()
         config.gatewayHost = "localhost"
         config.gatewayPort = 18901
         config.channelToken = try await rig("/token") as? String ?? ""
         config.speechPauseThreshold = pause
-        var tuning = AppTuning()
-        tuning.dropGraceSeconds = grace
-        app = SessionViewModel(config: config, speechManager: SpeechManager(hardware: world.hardware, speakingBase: speakingBase), tuning: tuning)
+        app = SessionViewModel(config: config, speechManager: SpeechManager(hardware: world.hardware, speakingBase: speakingBase), tuning: AppTuning())
         await app.connect()
         try await waitUntil("connected and in standby") { self.app.state == .standby && self.world.microphone.isRunning }
         world.mustStayAwake = true
