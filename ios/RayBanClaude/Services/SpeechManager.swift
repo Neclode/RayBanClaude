@@ -94,6 +94,7 @@ final class SpeechManager: NSObject, ObservableObject {
     /// Recording runs continuously (also with the iPhone locked) – only the recognition switches.
     /// It used to be stopped after every sentence; in the background iOS then won't let it restart.
     private let audioEngine = AVAudioEngine()
+    private let keepAwake = KeepAwakeRecorder()
     private let sink = RecognitionSink()
     private var tapInstalled = false
     private var languageCode: String = ClaudeConfig.defaultLanguage
@@ -238,14 +239,13 @@ final class SpeechManager: NSObject, ObservableObject {
     /// (iPhone 48 kHz, glasses/HFP 8–16 kHz).
     private func ensureEngineRunning() throws {
         try AudioSessionManager.shared.configureForVoiceChat()
-        try startEngine()
-    }
-
-    private func startEngine() throws {
         if !tapInstalled {
+            if !audioEngine.isRunning { audioEngine.reset() } // forget the format of the previous route
             let inputNode = audioEngine.inputNode
             let format = inputNode.outputFormat(forBus: 0)
-            guard format.channelCount > 0, format.sampleRate > 0 else {
+            // While the route is changing the two rates differ, and installTap then ends the app with an exception
+            // that Swift cannot catch (crash in build 15)
+            guard format.channelCount > 0, format.sampleRate > 0, format.sampleRate == inputNode.inputFormat(forBus: 0).sampleRate else {
                 throw SpeechError.inputNotReady
             }
             inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [sink] buffer, _ in
@@ -257,6 +257,7 @@ final class SpeechManager: NSObject, ObservableObject {
             audioEngine.prepare()
             try audioEngine.start()
         }
+        keepAwake.stop() // the real recording has taken over
     }
 
     /// Release the microphone completely (no wake word, app disconnected) – the orange dot disappears too
@@ -281,7 +282,7 @@ final class SpeechManager: NSObject, ObservableObject {
         case .standby: enterStandby()
         case .command: handleRecognitionEnd()
         case .bargeIn: stopListening()
-        case nil: if speaksOverGlasses { try? startEngine() }
+        case nil: break
         }
     }
 
@@ -402,9 +403,11 @@ final class SpeechManager: NSObject, ObservableObject {
         // Over the glasses the microphone is off while Claude speaks (see configureForGlassesPlayback), so there is
         // no voice barge-in – the stop button interrupts. Listening resumes afterwards.
         speaksOverGlasses = AudioSessionManager.shared.isBluetoothConnected
-        if speaksOverGlasses { releaseMicrophone() }
+        if speaksOverGlasses {
+            keepAwake.start()
+            releaseMicrophone()
+        }
         speakWithApple(text, overGlasses: speaksOverGlasses)
-        if speaksOverGlasses { try? startEngine() } // nobody listens to it, it keeps the app awake (see configureForGlassesPlayback)
         guard bargeInEnabled, !speaksOverGlasses else { return }
         do {
             try startListening(mode: .bargeIn)
@@ -430,11 +433,11 @@ final class SpeechManager: NSObject, ObservableObject {
         onSpeechFinished?()
     }
 
-    /// The recording was set up for the iPhone's microphone – the next listening sets it up for the glasses again
+    /// `keepAwake` goes on until the next listening has the microphone, at the latest a few seconds from now
     private func endGlassesSpeech() {
         guard speaksOverGlasses else { return }
         speaksOverGlasses = false
-        releaseMicrophone()
+        keepAwake.stop(after: 5)
     }
 
     private func speakWithApple(_ text: String, overGlasses: Bool) {
@@ -461,6 +464,37 @@ final class SpeechManager: NSObject, ObservableObject {
 extension SpeechManager: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in self.finishSpeaking() }
+    }
+}
+
+/// Records into nowhere while a reply plays over the glasses: an app in the background that stops recording is
+/// suspended and may not start again. AVAudioRecorder copes with route changes, unlike a tap on AVAudioEngine.
+@MainActor
+final class KeepAwakeRecorder {
+    private var recorder: AVAudioRecorder?
+    private var stopTask: Task<Void, Never>?
+
+    func start() {
+        stopTask?.cancel()
+        guard recorder == nil else { return }
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1]
+        recorder = try? AVAudioRecorder(url: URL(fileURLWithPath: "/dev/null"), settings: settings)
+        recorder?.record()
+    }
+
+    func stop() {
+        stopTask?.cancel()
+        recorder?.stop()
+        recorder = nil
+    }
+
+    func stop(after seconds: UInt64) {
+        stopTask?.cancel()
+        stopTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.stop()
+        }
     }
 }
 
