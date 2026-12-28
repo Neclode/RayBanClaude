@@ -44,11 +44,32 @@ targets:
         CODE_SIGN_STYLE: Automatic
         SWIFT_EMIT_LOC_STRINGS: NO
 
+  # Runs in the iPhone simulator (job "test" in ios-build.yml); never part of the installed app
+  RayBanClaudeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - RayBanClaudeTests
+    dependencies:
+      - target: RayBanClaude
+      - package: meta-wearables-dat-ios
+        product: MWDATMockDevice
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.raybanclaude.tests
+        SWIFT_VERSION: "5.0"
+
 schemes:
   RayBanClaude:
     build:
       targets:
         RayBanClaude: all
+        RayBanClaudeTests: [test]
+    test:
+      config: Debug
+      targets:
+        - RayBanClaudeTests
     run:
       config: Debug
     archive:
